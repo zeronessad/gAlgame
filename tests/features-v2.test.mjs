@@ -453,8 +453,12 @@ test('POST /api/plugins/local discovers plugins from plugins/ directory', async 
 });
 
 test('galgame-mcp-manager standalone plugin validates, packs and roundtrips cleanly', async () => {
-  const zipPath = path.resolve('dist/plugins/galgame-mcp-manager-v1.0.0.zip');
-  const diskZip = await fs.readFile(zipPath);
+  const pluginDir = path.resolve('plugins/mcp-manager');
+  const manifest = JSON.parse(await fs.readFile(path.join(pluginDir, 'manifest.json'), 'utf8'));
+  const entries = await fs.readdir(pluginDir, { withFileTypes: true });
+  const extra = await Promise.all(entries.filter(entry => entry.isFile() && entry.name !== 'manifest.json')
+    .map(async entry => [entry.name, await fs.readFile(path.join(pluginDir, entry.name))]));
+  const diskZip = await packPluginZip(manifest, Object.fromEntries(extra));
   const files = await readZip(diskZip);
   for (const required of ['manifest.json', 'client.js', 'mcp-bridge.mjs', 'mcp-server.mjs', 'server-routes.mjs', 'README.md']) {
     assert.ok(Object.hasOwn(files, required), `Missing ${required} in mcp-manager zip`);
