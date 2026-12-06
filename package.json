@@ -1,0 +1,20 @@
+{
+  "name": "galgame",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "gAlgame · Local-first AI visual novel studio",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "mcp": "node mcp-server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "pack:unpacker-plugin": "node scripts/pack-unpacker-plugin.mjs",
+    "pack:memory-services-plugin": "node scripts/pack-memory-services-plugin.mjs",
+    "pack:mcp-plugin": "node scripts/pack-mcp-plugin.mjs",
+    "build:apk": "node scripts/build-apk.mjs",
+    "check": "node --check server.mjs && node --check mcp-server.mjs && node --check src/mcp-bridge.mjs && node --check scripts/pack-unpacker-plugin.mjs && node --check scripts/pack-mcp-plugin.mjs && node --check scripts/pack-memory-services-plugin.mjs && node --check plugins/memory-services/client.js && node --check plugins/memory-services/workflow.js && node --check plugins/memory-services/studio.js && node --check scripts/build-apk.mjs && node --check src/store.js && node --check src/story-graph.js && node --check src/story-import.js && node --check src/story-studio.js && node --check src/story-timeline-canvas.js && node --check src/story-timeline-runtime.js && node --check src/asset-tree.js && node --check src/game-media.js && node --check src/game-session.js && node --check src/app.js && node --check src/icons.js && node --check src/fonts.js && node --check src/motion.js && node --check src/engine.js && node --check src/dialogue-settings.js && node --check src/prompt-template.js && node --check src/voice-rules.js && node --check src/story-memory.js && node --check src/story-save.js && node --check src/providers.js && node --check src/workflow-diagnostics.js && node --check src/workflow-layout.js && node --check src/workflow-touch.js && node --check src/image-workflow.js && node --check src/image-workflow-canvas.js && node --check src/tts-workflow.js && node --check src/tts-workflow-canvas.js && node --check src/android-bridge.js && node --check src/tavern.js && node --check src/renderer.js && node --check src/zip.js && node --check src/plugins.js && node --check src/audio.js && node --check plugins/galgame-unpacker/client.js && node --check plugins/galgame-unpacker/unpacker.js && node --check plugins/galgame-unpacker/game-archives.js && node --check plugins/galgame-unpacker/ons-archives.js && node --check plugins/galgame-unpacker/escude-archives.js && node --check plugins/galgame-unpacker/game-scripts.js && node --check plugins/galgame-unpacker/desktop-unpack.mjs && node --check plugins/galgame-unpacker/desktop-escude.mjs && node --check plugins/galgame-unpacker/server-routes.mjs && node --check plugins/mcp-manager/client.js && node --check plugins/mcp-manager/mcp-bridge.mjs && node --check plugins/mcp-manager/mcp-server.mjs && node --check plugins/mcp-manager/server-routes.mjs && node --check plugins/mcp-manager/stdio-client.mjs"
+  },
+  "engines": { "node": ">=22" }
+}

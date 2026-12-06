@@ -1,0 +1,36 @@
+{
+  "schema": "galgame-plugin/1",
+  "id": "galgame-mcp-manager",
+  "name": "MCP 服务管理",
+  "version": "1.0.0",
+  "author": "gAlgame",
+  "description": "提供外部 Agent 对话接手（直接复用外部 Agent 订阅额度在 WebUI 对话）、项目内解包/打包/作品检查等 MCP 工具，并支持连接天气、位置、时间、搜索等外部 MCP 服务。",
+  "builtin": true,
+  "entryModule": "/plugins/mcp-manager/client.js",
+  "bundleFiles": [
+    "client.js",
+    "mcp-bridge.mjs",
+    "mcp-server.mjs",
+    "server-routes.mjs",
+    "stdio-client.mjs",
+    "README.md"
+  ],
+  "tools": [
+    {
+      "id": "open-mcp-server",
+      "label": "服务管理",
+      "icon": "link",
+      "primary": true,
+      "desktopOnly": false,
+      "description": "配置外部 Agent 接手 WebUI 对话（消耗外部 Agent 额度）及项目解包/打包等 MCP 工具"
+    },
+    {
+      "id": "open-external-mcp",
+      "label": "外部工具",
+      "icon": "globe",
+      "primary": false,
+      "desktopOnly": false,
+      "description": "连接天气、位置、时间、搜索等外部 MCP 服务，辅助项目获取实时环境信息"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "schema": "galgame-plugin/1",
+  "id": "galgame-memory-services",
+  "name": "向量与决策",
+  "version": "1.3.0",
+  "author": "gAlgame",
+  "description": "通过节点工作流配置和运行向量记忆召回与结构化决策。",
+  "builtin": true,
+  "entryModule": "/plugins/memory-services/client.js",
+  "bundleFiles": ["client.js", "workflow.js", "studio.js"],
+  "tools": [
+    { "id": "vector-workflow", "label": "向量工作流", "icon": "settings", "primary": true },
+    { "id": "decision-workflow", "label": "决策工作流", "icon": "settings", "primary": false }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "schema": "galgame-plugin/1",
+  "id": "gAlgame-unpacker",
+  "name": "Galgame 通用解包器",
+  "version": "1.0.0",
+  "author": "gAlgame",
+  "description": "整合的开源 Galgame 解包引擎插件，支持多种格式。",
+  "builtin": true,
+  "entryModule": "/plugins/galgame-unpacker/client.js",
+  "binaryDirs": ["bin/garbro-mod"],
+  "bundleFiles": [
+    "client.js",
+    "unpacker.js",
+    "game-archives.js",
+    "ons-archives.js",
+    "escude-archives.js",
+    "game-scripts.js",
+    "desktop-unpack.mjs",
+    "desktop-escude.mjs",
+    "server-routes.mjs"
+  ],
+  "tools": [
+    {
+      "id": "unpack-files",
+      "label": "打开解包器",
+      "icon": "upload",
+      "primary": true,
+      "desktopOnly": false,
+      "description": "选择游戏归档（XP3、RPA、PFS、ARC、NSA、SAR、NS2、001、script.db 等）或整个游戏目录解包生成标准 .zip"
+    },
+    {
+      "id": "local-packages",
+      "label": "本机成品包",
+      "icon": "folder",
+      "primary": false,
+      "desktopOnly": true,
+      "description": "管理 dist/unpacked/ 目录下的本机已解包 .zip 成品包"
+    }
+  ]
+}
