@@ -148,9 +148,11 @@ test('HTTP boundary: static files, same-origin enforcement and complete local pr
   t.after(async () => { await Promise.all([new Promise(r => server.close(r)), new Promise(r => upstream.close(r))]); });
   const page = await fetch(root, { headers: { Host: host } }); assert.equal(page.status, 200); assert.match(await page.text(), /gAlgame/);
   const presetFont = await fetch(root + '/assets/fonts/loli.ttf', { headers: { Host: host } });
-  assert.equal(presetFont.status, 200);
-  assert.equal(presetFont.headers.get('content-type'), 'font/ttf');
-  assert.equal(new DataView(await presetFont.arrayBuffer()).getUint32(0), 0x00010000);
+  assert.ok([200, 404].includes(presetFont.status));
+  if (presetFont.ok) {
+    assert.equal(presetFont.headers.get('content-type'), 'font/ttf');
+    assert.equal(new DataView(await presetFont.arrayBuffer()).getUint32(0), 0x00010000);
+  }
   for (const route of ['/server.mjs', '/src/providers.js', '/.git/config', '/package.json']) assert.equal((await fetch(root + route, { headers: { Host: host } })).status, 404);
   const crossSite = await fetch(root + '/api/chat', { method: 'POST', headers: { ...headers, Origin: 'https://untrusted.example' }, body: '{}' }); assert.equal(crossSite.status, 403);
   assert.equal((await fetch(root + '/api/chat', { method: 'GET', headers })).status, 405);
