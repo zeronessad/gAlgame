@@ -44,6 +44,8 @@ npm test
 
 ### Android
 
+[从 GitHub Releases 下载 APK](https://github.com/zeronessad/gAlgame/releases/latest)。
+
 安装 JDK 21 和 Android SDK，在 SDK Manager 中安装 Android SDK Platform 34 和 Build Tools 34.0.0。将 `JAVA_HOME` 和 `ANDROID_HOME` 指向工具目录，运行 `npm run build:apk`。APK 输出到本地 `dist/gAlgame.apk`。
 
 ### 可选解包工具
