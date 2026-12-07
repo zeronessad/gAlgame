@@ -382,6 +382,18 @@ const root = document.querySelector('#app');
 const modal = document.querySelector('#modal');
 const runningOnAndroid = Boolean(window.AndroidBridge);
 document.documentElement.classList.toggle('native-android', runningOnAndroid);
+const compactLandscape = matchMedia('(max-width: 1100px) and (max-height: 520px) and (orientation: landscape)');
+
+function placeStageSourceTools() {
+  if (!runningOnAndroid) return;
+  const stage = root.querySelector('.play-main > .stage');
+  const controls = root.querySelector('.play-main > .stage-source-tools');
+  if (!stage || !controls) return;
+  if (compactLandscape.matches) {
+    if (stage.nextElementSibling !== controls) stage.after(controls);
+  } else if (stage.previousElementSibling !== controls) stage.before(controls);
+}
+compactLandscape.addEventListener('change', placeStageSourceTools);
 
 const E = v => String(v ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -449,6 +461,7 @@ function toast(message, error = false) {
 }
 
 async function save() {
+  clearPendingStageSave();
   try {
     await saveWrite;
     if (!activeStageTimeline(S)) delete S.stageTimeline;
@@ -460,6 +473,23 @@ async function save() {
     toast(error?.code === 'WORKSPACE_CONFLICT' ? error.message : '本地存储写入失败，可能空间不足，请导出存档备份。', true);
     return false;
   }
+}
+
+let stageSaveTimer;
+let stageSaveStarted = 0;
+function clearPendingStageSave() {
+  clearTimeout(stageSaveTimer);
+  stageSaveTimer = undefined;
+  stageSaveStarted = 0;
+}
+
+function savePlaybackProgress() {
+  if (!runningOnAndroid || document.hidden) return saveAfterStagePaint();
+  const now = performance.now();
+  stageSaveStarted ||= now;
+  clearTimeout(stageSaveTimer);
+  // Keep the full workspace write out of short bursts of dialogue advances.
+  stageSaveTimer = setTimeout(save, Math.min(850, Math.max(0, stageSaveStarted + 5000 - now)));
 }
 
 async function saveAfterStagePaint() {
@@ -656,18 +686,10 @@ function sidebarHtml() {
   `;
 }
 
-function topbarHtml() {
+function topbarHtml(mcpTakeover) {
   const name = [...navs, ['personas', '用户卡'], ['connections', '模型与连接'], ['theme', '外观与主题']].find(n => n[0] === view)?.[1] || '故事舞台';
-  const mcpTakeover = isMcpTakeoverActive();
   const isLive = mcpTakeover || S.settings.mode === 'live';
   const badgeText = mcpTakeover ? 'MCP 接手' : (isLive ? 'AI 实时' : 'Demo');
-  const modelLabel = mcpTakeover
-    ? '外部 Agent 额度'
-    : isLive
-      ? llmDisplayLabel(S.settings.llm)
-      : isStoryActive()
-        ? `本地演示 · 第 ${S.story.turn + 1} 幕`
-        : '等待载入剧本';
   return `
     <div class="topbar-left">
       ${iconButton('menu', '展开或收起菜单', 'menu', '', 'mobile-menu-btn')}
@@ -681,7 +703,7 @@ function topbarHtml() {
           <span class="status-dot ${isLive ? 'live' : ''}" aria-hidden="true"></span>
           <span>${badgeText}</span>
         </span>
-        <span class="pill-text">${E(modelLabel)}</span>
+        <span class="pill-text"></span>
         ${I('chevron')}
       </button>
       ${iconButton('toggle-dark', S.theme.dark ? '切换浅色外观' : '切换深色外观', S.theme.dark ? 'sun' : 'moon')}
@@ -4530,6 +4552,7 @@ function syncSidebar() {
   const sidebar = root.querySelector('.sidebar-content');
   for (const button of sidebar.querySelectorAll('[data-view]')) {
     const active = button.dataset.view === view;
+    if (active === button.classList.contains('active')) continue;
     button.classList.toggle('active', active);
     if (active) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
@@ -4591,7 +4614,14 @@ function syncChrome() {
   toggle.setAttribute('aria-label', toggleLabel);
   toggle.title = `${toggleLabel} (Ctrl+B)`;
   syncSidebar();
-  setMarkup(root.querySelector('.topbar'), topbarHtml());
+  const topbar = root.querySelector('.topbar');
+  const mcpTakeover = isMcpTakeoverActive();
+  setMarkup(topbar, topbarHtml(mcpTakeover));
+  const label = topbar.querySelector('.pill-text');
+  const model = mcpTakeover ? '外部 Agent 额度'
+    : S.settings.mode === 'live' ? llmDisplayLabel(S.settings.llm)
+    : isStoryActive() ? `本地演示 · 第 ${S.story.turn + 1} 幕` : '等待载入剧本';
+  if (label.textContent !== model) label.textContent = model;
   setMarkup(root.querySelector('.mobile-bottom-nav'), mobileBottomNavHtml());
 }
 
@@ -5362,7 +5392,10 @@ function render(animateView = false) {
   main.innerHTML = views[view]();
   if (view === 'assets') syncAssetSelection();
   watchGamePortraits(root);
-  if (view === 'play') syncStageBackgroundAspect(root.querySelector('.stage'));
+  if (view === 'play') {
+    placeStageSourceTools();
+    syncStageBackgroundAspect(root.querySelector('.stage'));
+  }
   if (view === 'stories' && editingStoryTarget?.tab === 'tree') mountStoryTimelineIfNeeded();
   if (view === 'connections' && connectionTab === 'image') mountConnectionsImageWorkflow();
   if (view === 'connections' && connectionTab === 'tts') mountConnectionsTtsWorkflow();
@@ -5410,20 +5443,27 @@ function updatePlayStageInPlace({ reveal = false } = {}) {
   updateStageCast(stage, stagePortraitsHtml());
 
   const sourceHeading = root.querySelector('.story-heading .story-kicker');
-  if (sourceHeading) sourceHeading.textContent = storyKickerText(st);
+  if (sourceHeading) {
+    const kicker = storyKickerText(st);
+    if (sourceHeading.textContent !== kicker) sourceHeading.textContent = kicker;
+  }
   const sourceTools = root.querySelector('.stage-source-tools');
   if (sourceTools) setMarkup(sourceTools, stageSourceToolsHtml(st));
   const sourceEnding = root.querySelector('.source-ending');
   if (sourceEnding) sourceEnding.hidden = !st.scriptFinished;
 
   const hudPills = stage.querySelectorAll('.stage-hud-pill');
-  if (hudPills[0]) hudPills[0].innerHTML = `${I('book')}<span>${E(st.chapter)}</span><span class="stage-hud-sep">·</span><span class="mono">第 ${st.turn + 1} 幕</span>`;
-  if (hudPills[1]) hudPills[1].innerHTML = `${I('globe')}<span>${E(st.scene)}</span>`;
+  setMarkup(hudPills[0], `${I('book')}<span>${E(st.chapter)}</span><span class="stage-hud-sep">·</span><span class="mono">第 ${st.turn + 1} 幕</span>`);
+  setMarkup(hudPills[1], `${I('globe')}<span>${E(st.scene)}</span>`);
 
   const rendered = currentRenderedTurn();
   box.classList.toggle('thinking', busy);
-  box.innerHTML = dialogueBoxContent(ending, rendered);
-  if (reveal && !busy) revealContent(box.querySelector('#dialogue-text'));
+  setMarkup(box, dialogueBoxContent(ending, { dialogueHtml: '' }));
+  const dialogueText = box.querySelector('#dialogue-text');
+  if (!busy && dialogueText && dialogueText.innerHTML !== rendered.dialogueHtml) {
+    dialogueText.innerHTML = rendered.dialogueHtml;
+  }
+  if (reveal && !busy && !runningOnAndroid) revealContent(dialogueText);
 
   const widgetsEl = root.querySelector('#stage-widgets');
   setMarkup(widgetsEl, stageWidgetsHtml(rendered.widgets));
@@ -5468,7 +5508,7 @@ function updatePlayStageInPlace({ reveal = false } = {}) {
   }
 
   if (setMarkup(choicesEl, stageChoicesHtml(ending)) && reveal && !busy && st.choices.length) revealContent(choicesEl);
-  if (footnoteEl) footnoteEl.innerHTML = playFootnoteHtml();
+  setMarkup(footnoteEl, playFootnoteHtml());
   if (composerInput) {
     composerInput.disabled = busy || !!ending;
     if (!busy) composerInput.value = '';
@@ -5695,6 +5735,7 @@ let appInBackground = false;
 function setAppBackground(hidden) {
   appInBackground = Boolean(hidden);
   if (appInBackground) {
+    if (stageSaveTimer !== undefined) void save();
     stopAuto();
     if (!(speechPlayback || voiceSettings()).background) stopSpeech();
     sourceEffects?.pause();
@@ -5921,6 +5962,10 @@ function doGameImport(files, form) {
     }
     options.log(`正在保存作品及 ${result.game.media.size} 项素材…`);
     await installReviewedGame(result.game);
+    if (files.length === 1) {
+      const [file] = files;
+      window.AndroidBridge?.releaseImportedZip?.(file.name, file.size, file.lastModified);
+    }
   });
 }
 
@@ -7391,7 +7436,7 @@ async function advance(input = '', delta = {}, choiceIndex) {
         stopSpeech();
         await refreshGameMedia();
         updatePlayStageInPlace({ reveal: true });
-        await saveAfterStagePaint();
+        await savePlaybackProgress();
         autoSpeakStageLine();
         scheduleAuto();
       } catch (error) { stopAuto(); toast(error.message, true); }
@@ -7421,7 +7466,7 @@ async function advance(input = '', delta = {}, choiceIndex) {
       stopSpeech();
       await refreshGameMedia();
       updatePlayStageInPlace({ reveal: true });
-      await saveAfterStagePaint();
+      await savePlaybackProgress();
       autoSpeakStageLine();
       scheduleAuto();
     } catch (error) { toast(error.message, true); }
@@ -12600,7 +12645,7 @@ document.addEventListener('keydown', event => {
 
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
     event.preventDefault();
-    if (matchMedia('(max-width: 840px), (max-width: 1100px) and (max-height: 520px) and (orientation: landscape)').matches) {
+    if (matchMedia('(max-width: 840px)').matches || compactLandscape.matches) {
       menuOpen = !menuOpen;
       syncChrome();
     } else toggleSidebar();

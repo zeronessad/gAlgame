@@ -184,13 +184,14 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
     const readout = container.querySelector('.rf-zoom-readout');
     if (!wf || !shell || !viewport) return;
     const vp = wf.viewport || { x: 0, y: 0, zoom: 1 };
-    viewport.style.transform = `translate(${vp.x}px, ${vp.y}px) scale(${vp.zoom})`;
-    if (grid) {
+    viewport.style.transform = `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.zoom})`;
+    if (grid && !globalThis.AndroidBridge) {
       const gap = Math.max(10, 22 * vp.zoom);
       grid.style.backgroundSize = `${gap}px ${gap}px`;
       grid.style.backgroundPosition = `${vp.x}px ${vp.y}px`;
     }
-    if (readout) readout.textContent = `${Math.round(vp.zoom * 100)}%`;
+    const zoomText = `${Math.round(vp.zoom * 100)}%`;
+    if (readout && readout.textContent !== zoomText) readout.textContent = zoomText;
   }
 
   function renderNodes() {
@@ -216,7 +217,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       return `
         <div class="rf-node ${isSelected ? 'is-selected' : ''} ${statusCls} type-${E(node.type)}"
              data-node-id="${E(node.id)}"
-             style="left:${Math.round(node.x)}px;top:${Math.round(node.y)}px;width:${WORKFLOW_NODE_WIDTH}px;height:${WORKFLOW_NODE_HEIGHT}px">
+             style="transform:translate(${Math.round(node.x)}px,${Math.round(node.y)}px);width:${WORKFLOW_NODE_WIDTH}px;height:${WORKFLOW_NODE_HEIGHT}px">
           <div class="rf-handle rf-handle-target" data-handle="target" data-node-id="${E(node.id)}" title="输入端点"></div>
           <div class="rf-node-body">
             <div class="rf-node-head">
@@ -1315,11 +1316,6 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       const nodeId = nodeEl.dataset.nodeId;
       const node = wf.nodes.find(n => n.id === nodeId);
       if (!node) return;
-      selectedNodeId = nodeId;
-      selectedEdgeId = null;
-      renderNodes();
-      renderEdges();
-      renderInspector();
       dragState = {
         kind: 'node',
         nodeId,
@@ -1333,11 +1329,6 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       return;
     }
 
-    selectedNodeId = null;
-    selectedEdgeId = null;
-    renderNodes();
-    renderEdges();
-    renderInspector();
     dragState = {
       kind: 'pan',
       startClientX: event.clientX,
@@ -1365,8 +1356,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       if (node && nodeEl) {
         node.x = Math.round(dragState.origX + dx);
         node.y = Math.round(dragState.origY + dy);
-        nodeEl.style.left = `${node.x}px`;
-        nodeEl.style.top = `${node.y}px`;
+        nodeEl.style.transform = `translate(${node.x}px, ${node.y}px)`;
         for (const edge of wf.edges) {
           if (edge.source !== node.id && edge.target !== node.id) continue;
           const group = shell.querySelector(`.rf-edge-group[data-edge-id="${CSS.escape(edge.id)}"]`);
@@ -1463,6 +1453,17 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       return;
     }
 
+    const selection = current.kind === 'node' ? current.nodeId : current.moved ? selectedNodeId : null;
+    if (selection !== selectedNodeId || (!current.moved && selectedEdgeId)) {
+      const hadEdge = Boolean(selectedEdgeId);
+      selectedNodeId = selection;
+      selectedEdgeId = null;
+      for (const card of shell.querySelectorAll('.rf-node')) {
+        card.classList.toggle('is-selected', card.dataset.nodeId === selection);
+      }
+      if (hadEdge) renderEdges();
+      renderInspector();
+    }
     if (current.moved) mutate(current.kind === 'pan' ? 'viewport' : 'move-node');
   };
 

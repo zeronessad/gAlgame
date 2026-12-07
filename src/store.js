@@ -137,7 +137,7 @@ function writeMediaBatch(gameId, items) {
 export async function putGameMedia(gameId, media) {
   // ZIP slices can retain a link to the Android file picker URI. IndexedDB's
   // separate Blob writer may reject that link even after the page read it.
-  let copyBeforeWriting = Boolean(globalThis.AndroidBridge);
+  let copyBeforeWriting = false;
   const batchBytesLimit = 8 * 1024 * 1024;
   let batch = [];
   let batchBytes = 0;
@@ -151,11 +151,9 @@ export async function putGameMedia(gameId, media) {
         copyBeforeWriting = true;
       }
     }
-    const detached = [];
-    for (const [path, blob] of batch) {
-      const bytes = await blob.arrayBuffer();
-      detached.push([path, new Blob([bytes], { type: blob.type })]);
-    }
+    // Materialize one bounded batch together, so each file read can overlap.
+    const detached = await Promise.all(batch.map(async ([path, blob]) =>
+      [path, new Blob([await blob.arrayBuffer()], { type: blob.type })]));
     await writeMediaBatch(gameId, detached);
   };
   try {

@@ -206,7 +206,7 @@ export async function readZip(bytes, { maxEntries = 500, maxBytes = 48 * 1024 * 
   const slice = async (start, size) => file ? new Uint8Array(await file.slice(start, start + size).arrayBuffer()) : u8.subarray(start, start + size);
   // ZIPs usually list adjacent local records together. Reuse a bounded read for
   // nearby headers and payloads while retaining the original Blob for stored media.
-  const readWindow = 1024 * 1024;
+  const readWindow = filter ? 1024 * 1024 : 4 * 1024 * 1024;
   let windowStart = -1;
   let windowBytes = new Uint8Array();
   const readLocal = async (start, size, prefetch = true) => {

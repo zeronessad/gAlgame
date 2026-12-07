@@ -6587,6 +6587,8 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
 
 .rf-node {
   position: absolute;
+  left: 0;
+  top: 0;
   min-width: 196px;
   max-width: 240px;
   background: #ffffff;
@@ -6736,11 +6738,26 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
 }
 
 .native-android .stage-portrait-img {
-  filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.28));
+  filter: none;
 }
 
-.native-android :is(.btn.quiet, .stage-hud-pill, .stage-fullscreen-btn) {
+.native-android .stage-actor {
+  transition: none;
+}
+
+.native-android :is(.btn.quiet, .topbar, .dialogue-box, .stage-hud-pill, .stage-fullscreen-btn,
+  .dialogue-insert-btn, .stage-inline-composer, .rf-floating-palette, .rf-controls) {
   backdrop-filter: none;
+}
+
+.native-android .stage .dialogue-box {
+  background: color-mix(in srgb, var(--dialogue) calc(var(--dialogue-opacity) * 100%), transparent);
+  box-shadow: none;
+  contain: paint;
+}
+
+.native-android :is(.stage-canvas, .stage .dialogue-box) {
+  transform: translateZ(0);
 }
 
 .native-android .btn {
@@ -6812,6 +6829,9 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
     min-height: 192px;
     height: calc(100dvh - 116px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
     border-radius: 14px;
+  }
+  .native-android .stage + .stage-source-tools {
+    margin-top: 8px;
   }
   .native-android .stage:not(:fullscreen) .dialogue-box {
     inset: auto 10px 9px;

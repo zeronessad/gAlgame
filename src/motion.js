@@ -7,6 +7,7 @@ const animations = new WeakMap();
 const pendingImages = new WeakMap();
 const pendingCasts = new WeakMap();
 const activeAnimations = new Set();
+const animateStageLayers = !globalThis.AndroidBridge;
 
 reducedMotion.addEventListener('change', () => {
   if (reducedMotion.matches) {
@@ -122,7 +123,7 @@ export function updateStageBackground(stage, src, alt) {
       current.after(incoming);
     } else canvas.prepend(incoming);
     syncStageBackgroundAspect(stage, src ? incoming : null);
-    const animation = animateElement(incoming, [{ opacity: 0 }, { opacity: 1 }], 480, dissolve);
+    const animation = animateStageLayers ? animateElement(incoming, [{ opacity: 0 }, { opacity: 1 }], 480, dissolve) : null;
     settle(animation, () => current?.remove());
   });
   ready?.(src ? incoming : null);
@@ -194,7 +195,7 @@ export async function updateStageCast(stage, html) {
           imageReady(preload).then(ok => {
             if (!ok || !current.isConnected) return;
             next.firstElementChild.replaceWith(preload);
-            animateElement(next, [{ opacity: 0 }, { opacity: 1 }], 180);
+            if (animateStageLayers) animateElement(next, [{ opacity: 0 }, { opacity: 1 }], 180);
           });
           current.appendChild(next);
         }
@@ -229,12 +230,12 @@ export async function updateStageCast(stage, html) {
       if (scrim) scrim.after(incoming);
       else canvas.append(incoming);
     }
-    animateElement(incoming, [{ opacity: 0 }, { opacity: 1 }], 200);
+    if (animateStageLayers) animateElement(incoming, [{ opacity: 0 }, { opacity: 1 }], 200);
   }
   if (current) {
     current.dataset.leaving = '';
     current.setAttribute('aria-hidden', 'true');
-    const exit = animateElement(current, [{ opacity: 1 }, { opacity: 0 }], 160, dissolve);
+    const exit = animateStageLayers ? animateElement(current, [{ opacity: 1 }, { opacity: 0 }], 160, dissolve) : null;
     settle(exit, () => current.remove());
   }
 }

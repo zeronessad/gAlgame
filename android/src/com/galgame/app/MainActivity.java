@@ -5,12 +5,14 @@ import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
@@ -30,6 +32,8 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 public final class MainActivity extends Activity {
@@ -40,6 +44,8 @@ public final class MainActivity extends Activity {
     private LocalBridgeServer bridgeServer;
     private AndroidBridge androidBridge;
     private ValueCallback<Uri[]> filePathCallback;
+    private int filePickerGeneration;
+    private final List<File> stagedImports = new ArrayList<>();
     private View customFullscreenView;
     private WebChromeClient.CustomViewCallback customViewCallback;
     private long lastBackPressMs = 0L;
@@ -136,6 +142,7 @@ public final class MainActivity extends Activity {
                 activity.filePathCallback.onReceiveValue(null);
             }
             activity.filePathCallback = callback;
+            activity.filePickerGeneration++;
 
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -209,8 +216,80 @@ public final class MainActivity extends Activity {
                 results = new Uri[]{data.getData()};
             }
         }
-        filePathCallback.onReceiveValue(results);
+        ValueCallback<Uri[]> callback = filePathCallback;
         filePathCallback = null;
+        if (results != null && results.length == 1 && ContentResolver.SCHEME_CONTENT.equals(results[0].getScheme())) {
+            Uri selected = results[0];
+            int generation = filePickerGeneration;
+            new Thread(() -> {
+                File staged = stageLargeZip(selected);
+                runOnUiThread(() -> {
+                    if (isDestroyed()) {
+                        removeStagedZip(staged);
+                        return;
+                    }
+                    if (generation != filePickerGeneration) {
+                        removeStagedZip(staged);
+                        callback.onReceiveValue(null);
+                        return;
+                    }
+                    if (staged != null) stagedImports.add(staged);
+                    callback.onReceiveValue(new Uri[]{staged == null ? selected : Uri.fromFile(staged)});
+                });
+            }, "galgame-zip-staging").start();
+        } else callback.onReceiveValue(results);
+    }
+
+    private File stageLargeZip(Uri source) {
+        final long limit = 1056L * 1024L * 1024L;
+        ContentResolver resolver = getContentResolver();
+        File target = null;
+        try (Cursor cursor = resolver.query(source,
+                new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst() || cursor.isNull(0) || cursor.isNull(1)) return null;
+            String name = new File(cursor.getString(0)).getName();
+            long expected = cursor.getLong(1);
+            if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip")
+                    || expected < 16L * 1024L * 1024L || expected > limit
+                    || getCacheDir().getUsableSpace() < expected + 64L * 1024L * 1024L) return null;
+
+            File cache = new File(getCacheDir(), "zip-imports");
+            if (!cache.isDirectory() && !cache.mkdir()) return null;
+            File[] directories = cache.listFiles();
+            long staleBefore = System.currentTimeMillis() - 24L * 60L * 60L * 1000L;
+            if (directories != null) for (File directory : directories) {
+                if (directory.lastModified() >= staleBefore) continue;
+                File[] files = directory.listFiles();
+                if (files != null) for (File file : files) file.delete();
+                directory.delete();
+            }
+            File directory = new File(cache, UUID.randomUUID().toString());
+            if (!directory.mkdir()) return null;
+            target = new File(directory, name);
+            runOnUiThread(() -> Toast.makeText(this, "正在准备大型 ZIP 文件", Toast.LENGTH_SHORT).show());
+            try (InputStream in = resolver.openInputStream(source); OutputStream out = new FileOutputStream(target)) {
+                if (in == null) throw new java.io.IOException("Selected ZIP cannot be opened");
+                byte[] buffer = new byte[256 * 1024];
+                long total = 0;
+                for (int read; (read = in.read(buffer)) != -1; ) {
+                    total += read;
+                    if (total > expected || Thread.currentThread().isInterrupted())
+                        throw new java.io.IOException("Selected ZIP changed or was cancelled");
+                    out.write(buffer, 0, read);
+                }
+                if (total != expected) throw new java.io.IOException("Selected ZIP is incomplete");
+            }
+            return target;
+        } catch (Exception ignored) {
+            removeStagedZip(target);
+            return null;
+        }
+    }
+
+    private static void removeStagedZip(File target) {
+        if (target == null) return;
+        target.delete();
+        target.getParentFile().delete();
     }
 
     @Override
@@ -266,6 +345,8 @@ public final class MainActivity extends Activity {
             bridgeServer.stop();
             bridgeServer = null;
         }
+        for (File staged : stagedImports) removeStagedZip(staged);
+        stagedImports.clear();
         super.onDestroy();
     }
 
@@ -276,6 +357,19 @@ public final class MainActivity extends Activity {
 
         AndroidBridge(MainActivity activity) {
             this.activity = activity;
+        }
+
+        @JavascriptInterface
+        public void releaseImportedZip(String name, long size, long modified) {
+            activity.runOnUiThread(() -> {
+                for (int i = 0; i < activity.stagedImports.size(); i++) {
+                    File file = activity.stagedImports.get(i);
+                    if (file.getName().equals(name) && file.length() == size && file.lastModified() == modified) {
+                        removeStagedZip(activity.stagedImports.remove(i));
+                        return;
+                    }
+                }
+            });
         }
 
         @JavascriptInterface

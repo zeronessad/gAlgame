@@ -194,11 +194,14 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
   }
 
   function applyViewport() {
-    vpEl.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`;
-    const step = 22 * viewport.zoom;
-    gridEl.style.backgroundSize = `${step}px ${step}px`;
-    gridEl.style.backgroundPosition = `${viewport.x}px ${viewport.y}px`;
-    if (zoomReadout) zoomReadout.textContent = `${Math.round(viewport.zoom * 100)}%`;
+    vpEl.style.transform = `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.zoom})`;
+    if (!globalThis.AndroidBridge) {
+      const step = 22 * viewport.zoom;
+      gridEl.style.backgroundSize = `${step}px ${step}px`;
+      gridEl.style.backgroundPosition = `${viewport.x}px ${viewport.y}px`;
+    }
+    const zoomText = `${Math.round(viewport.zoom * 100)}%`;
+    if (zoomReadout && zoomReadout.textContent !== zoomText) zoomReadout.textContent = zoomText;
   }
 
   const edgeGeometry = e => {
@@ -253,8 +256,8 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
   let edgeElements;
   let draftPath;
   let frame = 0;
+  let pendingPointerMove;
   function updateDraggedEdges() {
-    frame = 0;
     if (dragState?.kind === 'connect') {
       const { x1, y1, x2, y2 } = dragState;
       draftPath.setAttribute('d', bezierCurve(x1, y1, x2, y2).d);
@@ -276,7 +279,7 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
         const color = badgeColors.get(item.id);
         return `
           <div class="rf-node story-rf-node ${item.id === selectedId ? 'is-selected' : ''} ${status ? `is-${E(status)}` : ''}"
-               data-node-id="${E(item.id)}" style="left:${pos.x}px;top:${pos.y}px;width:${NODE_W}px;height:${NODE_H}px"
+               data-node-id="${E(item.id)}" style="transform:translate(${pos.x}px,${pos.y}px);width:${NODE_W}px;height:${NODE_H}px"
                role="button" tabindex="0">
             ${input ? `<span class="rf-handle rf-handle-target" data-node-id="${E(item.id)}" title="连接输入端" aria-hidden="true"></span>` : ''}
             <div class="rf-node-head">
@@ -296,7 +299,7 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
       return `
         <div class="rf-node story-rf-node ${meta.kindCls} ${meta.isSel ? 'is-selected' : ''} ${meta.isCurrent ? 'is-current' : ''}"
              data-node-id="${E(item.id)}"
-             style="left:${pos.x}px;top:${pos.y}px;width:${NODE_W}px;height:${NODE_H}px"
+             style="transform:translate(${pos.x}px,${pos.y}px);width:${NODE_W}px;height:${NODE_H}px"
              role="button" tabindex="0">
           ${!hooks.readOnly && !meta.isFork && !meta.isForkEnding ? `<span class="rf-handle rf-handle-target" data-node-id="${E(item.id)}" title="连接输入端" aria-hidden="true"></span>` : ''}
           <div class="story-rf-node-head">
@@ -462,6 +465,19 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
 
   function onPointerMove(event) {
     if (!dragState || dragState.pointerId !== event.pointerId) return;
+    pendingPointerMove = event;
+    if (!frame) frame = requestAnimationFrame(flushPointerMove);
+  }
+
+  function flushPointerMove() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    const event = pendingPointerMove;
+    pendingPointerMove = null;
+    if (event && dragState) applyPointerMove(event);
+  }
+
+  function applyPointerMove(event) {
     if (dragState.kind === 'node') {
       const dist = Math.hypot(event.clientX - dragState.startClientX, event.clientY - dragState.startClientY);
       if (dist > 3) dragState.moved = true;
@@ -472,9 +488,8 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
         y: Math.round(worldPt.y - dragState.offsetY)
       };
       posMap.set(dragState.nodeId, nextPos);
-      dragState.nodeEl.style.left = `${nextPos.x}px`;
-      dragState.nodeEl.style.top = `${nextPos.y}px`;
-      if (!frame) frame = requestAnimationFrame(updateDraggedEdges);
+      dragState.nodeEl.style.transform = `translate(${nextPos.x}px, ${nextPos.y}px)`;
+      updateDraggedEdges();
       return;
     }
     if (dragState.kind === 'connect') {
@@ -492,7 +507,7 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
           dragState.y2 = tgtPos.y + NODE_H / 2;
         }
       }
-      if (!frame) frame = requestAnimationFrame(updateDraggedEdges);
+      updateDraggedEdges();
       return;
     }
     if (dragState.kind === 'pan') {
@@ -507,10 +522,7 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
 
   function onPointerUp(event) {
     if (!dragState || dragState.pointerId !== event.pointerId) return;
-    if (frame) {
-      cancelAnimationFrame(frame);
-      updateDraggedEdges();
-    }
+    flushPointerMove();
     const finished = dragState;
     dragState = null;
     shell.classList.remove('is-connecting');
@@ -544,10 +556,7 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
 
   function onPointerCancel(event) {
     if (!dragState || dragState.pointerId !== event.pointerId) return;
-    if (frame) {
-      cancelAnimationFrame(frame);
-      updateDraggedEdges();
-    }
+    flushPointerMove();
     if (dragState.kind !== 'connect' && dragState.moved) emitLayoutChange();
     dragState = null;
     draftPath.removeAttribute('d');

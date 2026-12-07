@@ -1,23 +1,6 @@
 function edgeNearPoint(shell, point) {
-  let best;
-  let distance = 13;
-  for (const path of shell.querySelectorAll('.rf-edge-hit')) {
-    const box = path.getBoundingClientRect();
-    if (point.x < box.left - distance || point.x > box.right + distance ||
-        point.y < box.top - distance || point.y > box.bottom + distance) continue;
-    const matrix = path.getScreenCTM();
-    if (!matrix) continue;
-    const length = path.getTotalLength();
-    const scale = Math.hypot(matrix.a, matrix.b);
-    const steps = Math.max(2, Math.min(160, Math.ceil(length * scale / 8)));
-    for (let index = 0; index <= steps; index++) {
-      const local = path.getPointAtLength(length * index / steps);
-      const screen = new DOMPoint(local.x, local.y).matrixTransform(matrix);
-      const gap = Math.hypot(screen.x - point.x, screen.y - point.y);
-      if (gap < distance) { distance = gap; best = path; }
-    }
-  }
-  return best;
+  return document.elementsFromPoint(point.x, point.y)
+    .find(element => shell.contains(element) && element.matches('.rf-edge-hit, .rf-edge-label'));
 }
 
 export function mountWorkflowTouch(container, { viewport, minZoom, render, commit, cancelDrag }) {
