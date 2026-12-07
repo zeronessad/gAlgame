@@ -5369,11 +5369,21 @@ function render(animateView = false) {
   if (view === 'plugins' && memoryWorkflowView) {
     activeWorkflowStudio = memoryWorkflowView.mount(main.querySelector('#memory-workflow-studio-mount'));
   }
-  if (animateView) revealPage(main);
-  syncLibraryStage().then(changed => {
+  if (animateView) {
+    if (runningOnAndroid) {
+      // Keep the page, workflow canvas and backdrop filters out of the
+      // transition layer. Animate only the newly mounted heading.
+      animateElement(main.querySelector('.page-heading h1, .story-heading h2'), [
+        { opacity: 0.72, transform: 'translateY(4px)' },
+        { opacity: 1, transform: 'translateY(0)' }
+      ], 160);
+    } else revealPage(main);
+  }
+  if (view === 'play') syncLibraryStage().then(changed => {
     syncStageAudio();
     if (changed && view === 'play') updatePlayStageInPlace();
   }).catch(error => toast(error.message, true));
+  else syncStageAudio();
 }
 
 function updatePlayStageInPlace({ reveal = false } = {}) {
@@ -12590,7 +12600,7 @@ document.addEventListener('keydown', event => {
 
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
     event.preventDefault();
-    if (matchMedia('(max-width: 840px), (max-width: 960px) and (max-height: 500px) and (orientation: landscape)').matches) {
+    if (matchMedia('(max-width: 840px), (max-width: 1100px) and (max-height: 520px) and (orientation: landscape)').matches) {
       menuOpen = !menuOpen;
       syncChrome();
     } else toggleSidebar();
