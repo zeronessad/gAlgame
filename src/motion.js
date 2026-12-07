@@ -36,8 +36,8 @@ export function animateElement(element, frames, duration, easing = ease) {
 
 export function revealPage(element) {
   animateElement(element, [
-    { opacity: 0.65, transform: 'translateY(5px)' },
-    { opacity: 1, transform: 'translateY(0)' }
+    { opacity: 0.65 },
+    { opacity: 1 }
   ], 300);
 }
 

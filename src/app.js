@@ -103,7 +103,14 @@ import {
 let S = await load();
 let customFont = await getCustomFont().catch(() => null);
 let customFace;
+let presetFontAvailable;
+async function hasPresetFont() {
+  presetFontAvailable ??= document.fonts.load(`16px "${PRESET_FONT_FAMILY}"`, '字')
+    .then(faces => faces.length > 0, () => false);
+  return presetFontAvailable;
+}
 S.theme.fontFamily = normalizeFontChoice(S.theme.fontFamily, Boolean(customFont));
+if (S.theme.fontFamily === 'loli' && !await hasPresetFont()) S.theme.fontFamily = 'serif';
 S.theme.fontScope = S.theme.fontScope === 'dialogue' ? 'dialogue' : 'all';
 if (S.theme.fontFamily === 'custom') {
   try {
@@ -5402,16 +5409,7 @@ function render(animateView = false) {
   if (view === 'plugins' && memoryWorkflowView) {
     activeWorkflowStudio = memoryWorkflowView.mount(main.querySelector('#memory-workflow-studio-mount'));
   }
-  if (animateView) {
-    if (runningOnAndroid) {
-      // Keep the page, workflow canvas and backdrop filters out of the
-      // transition layer. Animate only the newly mounted heading.
-      animateElement(main.querySelector('.page-heading h1, .story-heading h2'), [
-        { opacity: 0.72, transform: 'translateY(4px)' },
-        { opacity: 1, transform: 'translateY(0)' }
-      ], 160);
-    } else revealPage(main);
-  }
+  if (animateView && !runningOnAndroid) revealPage(main);
   if (view === 'play') syncLibraryStage().then(changed => {
     syncStageAudio();
     if (changed && view === 'play') updatePlayStageInPlace();
@@ -6226,6 +6224,7 @@ async function restoreWorkspaceSave(snapshot) {
     editingStoryTarget.selectedEdge = null;
   }
   S.theme.fontFamily = normalizeFontChoice(S.theme.fontFamily, Boolean(customFont));
+  if (S.theme.fontFamily === 'loli' && !await hasPresetFont()) S.theme.fontFamily = 'serif';
   lastSourceCue = '';
   await refreshGameMedia();
   await syncLibraryStage();
@@ -10018,6 +10017,7 @@ document.addEventListener('click', async event => {
       S.theme.fontFamily = 'custom';
       S.theme.name = '自定义';
       await save();
+      if (modal.querySelector('#preset-font-import')) modal.close();
       render();
       toast('自定义字体已应用');
       return;
@@ -10060,6 +10060,7 @@ document.addEventListener('click', async event => {
       if (S.theme.fontFamily === 'custom' && !customFace) {
         try { await ensureCustomFace(); } catch { S.theme.fontFamily = 'serif'; }
       }
+      if (S.theme.fontFamily === 'loli' && !await hasPresetFont()) S.theme.fontFamily = 'serif';
       await save();
       render();
       return;
@@ -11359,6 +11360,21 @@ document.addEventListener('change', async event => {
     if (el.dataset.fontSetting === 'family') {
       const choice = normalizeFontChoice(el.value, Boolean(customFont));
       try {
+        if (choice === 'loli') {
+          const available = await hasPresetFont();
+          if (!el.isConnected || el.value !== choice) return;
+          if (!available) {
+            el.value = S.theme.fontFamily;
+            showModal('导入萝莉体', `
+              <p id="preset-font-import">请选择你本地的萝莉体字体文件，导入后可在字体菜单中切换。</p>
+              <div class="modal-actions">
+                ${button('close-modal', '取消', null, 'quiet')}
+                ${button('import-font', '选择字体文件', 'upload', 'primary')}
+              </div>
+            `);
+            return;
+          }
+        }
         if (choice === 'custom' && !customFace) {
           await ensureCustomFace();
           if (!el.isConnected || el.value !== choice) return;
