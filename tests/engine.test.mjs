@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { initialState, emptyStory, clearStoryStage, removeStageCharacters, clone, validateWorld, validateCharacter, isValidStoryFlagKey, storyFlagLabel, resolveStoryFlagKey, applyDynamicStoryRules, applyDelta, checkEnding, buildMessages, buildStoryHistoryEntries, collectSelectableCharacters, resolveCharacterCoverState, sanitizeNameColor, normalizeUnifiedCard, resolveSpeakerNameColor, resolveAutoInjectionProfile, buildAiAssistReplyMessages, buildLocalAssistReply, parseTurn, commitTurn, demoTurn, rollback, makeSave, restoreSave, cgPrompt, cleanWorkspace } from '../src/engine.js';
+import { initialState, emptyStory, clearStoryStage, removeStageCharacters, clone, validateWorld, validateCharacter, isValidStoryFlagKey, storyFlagLabel, resolveStoryFlagKey, applyDelta, checkEnding, buildMessages, buildStoryHistoryEntries, collectSelectableCharacters, resolveCharacterCoverState, sanitizeNameColor, normalizeUnifiedCard, resolveSpeakerNameColor, resolveAutoInjectionProfile, buildAiAssistReplyMessages, buildLocalAssistReply, parseTurn, commitTurn, demoTurn, rollback, makeSave, restoreSave, cgPrompt, cleanWorkspace, pushStageCheckpoint, trimStageCheckpointsForSave, STAGE_CHECKPOINT_LIMIT, SAVED_CHECKPOINT_LIMIT } from '../src/engine.js';
 import { BGM_OFF, createAudioEngine } from '../src/audio.js';
 import { characterFixture, worldFixture } from './workspace-fixtures.mjs';
 
@@ -38,6 +38,27 @@ test('demo choices reach a deterministic ending; rollback restores every branch 
   commitTurn(s, demoTurn(s, '格式化抹除'), '格式化抹除', { erasure: 2 }); assert.equal(s.story.endingId, 'nameless-morning');
   restoreSave(s, save); assert.equal(s.story.endingId, null); assert.equal(s.story.history.length, 4); assert.equal(s.story.checkpoints.length, 2);
 });
+test('stage checkpoints share one budget and a save keeps only a bounded slice of them', () => {
+  assert.equal(STAGE_CHECKPOINT_LIMIT, 48);
+  assert.equal(SAVED_CHECKPOINT_LIMIT, 12);
+  const s = storyState();
+  for (let i = 0; i < 60; i++) {
+    s.story.turn = i;
+    pushStageCheckpoint(s.story);
+  }
+  // The live stage keeps exactly one budget, newest last.
+  assert.equal(s.story.checkpoints.length, STAGE_CHECKPOINT_LIMIT);
+  assert.equal(s.story.checkpoints.at(-1).turn, 59);
+  const save = makeSave(s, '里程碑');
+  assert.equal(save.story.checkpoints.length, SAVED_CHECKPOINT_LIMIT);
+  assert.equal(save.story.checkpoints.at(-1).turn, 59);
+  assert.equal(s.story.checkpoints.length, STAGE_CHECKPOINT_LIMIT, 'saving must not truncate the live stage');
+  // A trimmed copy is a deep clone: mutating the save cannot reach the live stage.
+  save.story.checkpoints.at(-1).turn = -1;
+  assert.equal(s.story.checkpoints.at(-1).turn, 59);
+  assert.equal(trimStageCheckpointsForSave(null).checkpoints.length, 0);
+});
+
 test('save snapshots are independent and include character references and world rules', () => {
   const s = storyState(), saved = makeSave(s, 'test'); s.world.background = 'changed'; s.characters[0].reference = 'changed';
   restoreSave(s, saved); assert.notEqual(s.world.background, 'changed'); assert.equal(s.characters[0].reference, characterFixture.reference);

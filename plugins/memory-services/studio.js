@@ -240,12 +240,14 @@ export function mountMemoryWorkflowStudio(container, hooks) {
     const config = hooks.draftConnection(service);
     return `
       ${field(service === 'vector' ? 'API 基础地址或 /embeddings 地址' : '完整 API 地址', 'baseUrl', config.baseUrl, { type: 'url', required: true, maxlength: 1600 })}
-      ${field('模型 ID', 'model', config.model, { required: true, maxlength: 128 })}
-      ${field('API Key', 'apiKey', config.apiKey, { type: 'password', maxlength: 2048, placeholder: '仅在本次会话内使用' })}
+      ${field('模型 ID', 'model', config.model, { required: service !== 'vector', maxlength: 128 })}
+      ${field('API Key', 'apiKey', config.apiKey, { type: 'password', maxlength: 2048, placeholder: '保存在本机，清空后保存即可删除' })}
       ${field('超时秒数', 'timeoutSeconds', config.timeoutSeconds, { type: 'number', required: true, min: 5, max: 120 })}
       ${service === 'vector' ? `
+        <label class="toggle-row"><input type="checkbox" name="localLexical" ${config.localLexical ? 'checked' : ''}>本地字词检索</label>
+        <small class="muted">开启后按相同字词匹配，无需密钥，不调用向量 API。近义词召回能力有限。</small>
         <label class="toggle-row"><input type="checkbox" name="enabled" ${config.enabled ? 'checked' : ''}>启用舞台向量召回</label>
-        <small class="muted">对话模型使用「按相关度选取」时，舞台查询与当前角色可见的记忆会发送至此服务。</small>` : ''}
+        <small class="muted">对话模型使用「按相关度选取」时，仅在使用远程向量 API 时发送查询与当前角色可见的记忆。</small>` : ''}
       <small class="muted">同类型 API 节点共用连接配置。</small>`;
   }
 
@@ -526,7 +528,7 @@ export function mountMemoryWorkflowStudio(container, hooks) {
     const config = service && {
       baseUrl: formData.get('baseUrl').trim(), model: formData.get('model').trim(),
       apiKey: formData.get('apiKey').trim(), timeoutSeconds: Number(formData.get('timeoutSeconds')),
-      ...(service === 'vector' && { enabled: formData.has('enabled') })
+      ...(service === 'vector' && { enabled: formData.has('enabled'), localLexical: formData.has('localLexical') })
     };
     const buttons = [...form.querySelectorAll('[type=submit]')];
     savingNode = true;

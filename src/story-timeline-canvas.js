@@ -1,8 +1,8 @@
 import { isWorkflowDeleteKey, moveWorkflowEdge, renderWorkflowEdgeLabel, sanitizeHexColor } from './workflow-diagnostics.js';
 import { disconnectCross } from './icons.js';
-import { mountWorkflowTouch } from './workflow-touch.js';
+import { mountWorkflowTouch, observeTouchCanvas } from './workflow-touch.js';
 import {
-  MIN_WORKFLOW_ZOOM, WORKFLOW_NODE_WIDTH as NODE_W, WORKFLOW_NODE_HEIGHT as NODE_H,
+  MIN_WORKFLOW_ZOOM, normalizeWorkflowViewport, WORKFLOW_NODE_WIDTH as NODE_W, WORKFLOW_NODE_HEIGHT as NODE_H,
   workflowConnectionSource, workflowConnectionTarget, workflowGridPosition
 } from './workflow-layout.js';
 
@@ -54,7 +54,7 @@ function classifyNode(item, { entryNodeId, activeNodeId, selectedId, kind }) {
   } else if (isFork) {
     kindCls = `is-fork status-${n.forkStatus || 'active'}`;
     tagCls = `is-fork status-${n.forkStatus || 'active'}`;
-    tagText = n.forkStatus === 'converged'
+    tagText = n.isHistoryTurn ? '剧情记录' : n.forkStatus === 'converged'
       ? '已转回原作'
       : n.forkStatus === 'converging'
         ? '收束回原作'
@@ -119,11 +119,7 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
   let selectedEdgeKey = hooks.selectedEdgeKey || '';
 
   const customPositions = { ...(hooks.savedLayout?.positions || {}) };
-  const viewport = {
-    x: Number.isFinite(hooks.savedLayout?.viewport?.x) ? hooks.savedLayout.viewport.x : 0,
-    y: Number.isFinite(hooks.savedLayout?.viewport?.y) ? hooks.savedLayout.viewport.y : 0,
-    zoom: Number.isFinite(hooks.savedLayout?.viewport?.zoom) ? hooks.savedLayout.viewport.zoom : 1
-  };
+  const viewport = normalizeWorkflowViewport(hooks.savedLayout?.viewport, presentation?.minZoom);
   const hasSavedViewport = Boolean(
     hooks.savedLayout?.viewport
     && Number.isFinite(hooks.savedLayout.viewport.zoom)
@@ -131,9 +127,13 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
 
   const defaultPosFor = workflowGridPosition;
 
+  // A branch endpoint moves forward when a new turn is committed.
+  // Do not reuse its previous coordinates on top of the new history node.
+  const growing = new Set(layout.items.filter(item => item.node.isHistoryTurn && !customPositions[item.id])
+    .map(item => item.node.historyBranchId).filter(Boolean));
   const posMap = new Map();
   for (const item of layout.items) {
-    const saved = customPositions[item.id];
+    const saved = !growing.has(item.node.timelineId) && customPositions[item.id];
     if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
       posMap.set(item.id, { x: saved.x, y: saved.y });
     } else {
@@ -253,6 +253,14 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
   }
 
   const edgeById = new Map(layout.edges.map(edge => [edge.id, edge]));
+  const edgesByNode = new Map();
+  for (const edge of layout.edges) {
+    for (const nodeId of new Set([edge.fromId, edge.toId])) {
+      const connected = edgesByNode.get(nodeId) || [];
+      connected.push(edge);
+      edgesByNode.set(nodeId, connected);
+    }
+  }
   let edgeElements;
   let draftPath;
   let frame = 0;
@@ -263,9 +271,8 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
       draftPath.setAttribute('d', bezierCurve(x1, y1, x2, y2).d);
     } else if (dragState?.kind === 'node') {
       const { nodeId } = dragState;
-      for (const [id, edge] of edgeById) {
-        if (edge.fromId !== nodeId && edge.toId !== nodeId) continue;
-        moveWorkflowEdge(edgeElements.get(id), edgeGeometry(edge));
+      for (const edge of edgesByNode.get(nodeId) || []) {
+        moveWorkflowEdge(edgeElements.get(edge.id), edgeGeometry(edge));
       }
     }
   }
@@ -487,6 +494,8 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
         x: Math.round(worldPt.x - dragState.offsetX),
         y: Math.round(worldPt.y - dragState.offsetY)
       };
+      const previous = posMap.get(dragState.nodeId);
+      if (previous?.x === nextPos.x && previous.y === nextPos.y) return;
       posMap.set(dragState.nodeId, nextPos);
       dragState.nodeEl.style.transform = `translate(${nextPos.x}px, ${nextPos.y}px)`;
       updateDraggedEdges();
@@ -669,11 +678,13 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
   renderNodes();
   refreshEdges();
   updateDefaultBadgeColor(hooks.defaultBadgeColor);
+  const autoFit = observeTouchCanvas(() => viewport, fitView, () => dragState);
   if (hasSavedViewport) {
     applyViewport();
   } else {
     fitView();
   }
+  autoFit.watch(shell, !hasSavedViewport);
 
   shell.addEventListener('pointerdown', onPointerDown);
   window.addEventListener('pointermove', onPointerMove);
@@ -691,6 +702,7 @@ export function mountStoryTimelineCanvas(container, hooks = {}) {
   return {
     destroy() {
       stopTouch();
+      autoFit.disconnect();
       if (frame) cancelAnimationFrame(frame);
       shell.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);

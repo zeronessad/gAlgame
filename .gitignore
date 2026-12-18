@@ -14,9 +14,13 @@ android/debug.keystore
 [Aa][Gg][Ee][Nn][Tt][Ss].md
 /dist/
 /assets/fonts/
+/仅仅参考前端用/
 /plugins/galgame-unpacker/bin/
 *.zip
 *.apk
 *.aab
 *.keystore
 *.jks
+
+/config.json
+/config.json.*.tmp

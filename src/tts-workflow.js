@@ -1,4 +1,6 @@
-import { MIN_WORKFLOW_ZOOM, arrangeWorkflowNodes, normalizeWorkflowEdgeLabel } from './workflow-layout.js';
+import { matchesWorkflowTarget } from './card-identity.js';
+import { updateInheritedConnections } from './local-config.js';
+import { normalizeWorkflowViewport, arrangeWorkflowNodes, normalizeWorkflowEdgeLabel } from './workflow-layout.js';
 import {
   WorkflowConflictError,
   detectTtsWorkflowConflicts,
@@ -166,7 +168,7 @@ export function defaultAudioOutputNodeData(overrides = {}) {
   };
 }
 
-function normalizeTtsPlayback(source = {}) {
+export function normalizeTtsPlayback(source = {}) {
   return {
     autoVoice: source.autoVoice === true,
     autoUser: source.autoUser === true,
@@ -286,6 +288,7 @@ export function normalizeTtsWorkflow(raw, legacyTtsCfg = {}) {
     ? {
         kind: ['global', 'character', 'custom'].includes(raw.binding.kind) ? raw.binding.kind : 'custom',
         targetId: typeof raw.binding.targetId === 'string' ? raw.binding.targetId : '',
+        ...(typeof raw.binding.gameMediaId === 'string' && raw.binding.gameMediaId && { gameMediaId: raw.binding.gameMediaId }),
         targetName: typeof raw.binding.targetName === 'string' ? raw.binding.targetName : ''
       }
     : { kind: raw.id === DEFAULT_TTS_WORKFLOW_ID ? 'global' : 'custom', targetId: raw.id === DEFAULT_TTS_WORKFLOW_ID ? 'global' : '', targetName: '' };
@@ -295,11 +298,7 @@ export function normalizeTtsWorkflow(raw, legacyTtsCfg = {}) {
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '未命名语音工作流',
     binding,
     defaultBadgeColor: sanitizeBadgeColor(raw.defaultBadgeColor),
-    viewport: {
-      x: Number.isFinite(Number(vp.x)) ? Number(vp.x) : 0,
-      y: Number.isFinite(Number(vp.y)) ? Number(vp.y) : 0,
-      zoom: Number.isFinite(Number(vp.zoom)) ? Math.min(1.8, Math.max(MIN_WORKFLOW_ZOOM, Number(vp.zoom))) : 1
-    },
+    viewport: normalizeWorkflowViewport(vp),
     nodes,
     edges
   };
@@ -422,6 +421,7 @@ export function syncLegacyTtsFromDefaultWorkflow(settings) {
   if (!synthNode) return;
   const d = synthNode.data || {};
   const p = paramNode?.data || {};
+  const previousConnection = settings.tts;
   settings.tts = {
     ...(settings.tts || {}),
     protocol: d.protocol || 'custom-http',
@@ -438,6 +438,7 @@ export function syncLegacyTtsFromDefaultWorkflow(settings) {
     promptText: d.promptText ?? '',
     language: p.language || d.language || 'zh'
   };
+  updateInheritedConnections(settings,'tts',previousConnection);
 }
 
 export function createDedicatedTtsWorkflow({ name, binding, baseWorkflow = null, legacyOverride = null, defaultVoice = '', legacyTtsCfg = {} }) {
@@ -472,6 +473,7 @@ export function createDedicatedTtsWorkflow({ name, binding, baseWorkflow = null,
     binding: {
       kind: binding?.kind || 'custom',
       targetId: binding?.targetId || '',
+      ...(binding?.gameMediaId && { gameMediaId: binding.gameMediaId }),
       targetName: binding?.targetName || String(name || '').trim()
     },
     viewport: { x: 0, y: 0, zoom: 1 },
@@ -480,9 +482,9 @@ export function createDedicatedTtsWorkflow({ name, binding, baseWorkflow = null,
   };
 }
 
-export function findBoundTtsWorkflow(workflows = [], kind, targetId) {
+export function findBoundTtsWorkflow(workflows = [], kind, targetId, gameMediaId) {
   if (!Array.isArray(workflows) || !targetId) return null;
-  return workflows.find(wf => wf?.binding?.kind === kind && wf.binding.targetId === targetId) || null;
+  return workflows.find(wf => matchesWorkflowTarget(wf, kind, targetId, gameMediaId)) || null;
 }
 
 export function resolveTtsWorkflowForTask(settings, { character = null, explicitWorkflowId = '' } = {}) {
@@ -496,7 +498,7 @@ export function resolveTtsWorkflowForTask(settings, { character = null, explicit
   if (character) {
     const charById = character.ttsWorkflowId ? byId(character.ttsWorkflowId) : null;
     if (charById) return { workflow: charById, source: 'character' };
-    const charByBinding = findBoundTtsWorkflow(workflows, 'character', character.id);
+    const charByBinding = findBoundTtsWorkflow(workflows, 'character', character.id, character.gameMediaId);
     if (charByBinding) return { workflow: charByBinding, source: 'character' };
   }
   const def = byId(DEFAULT_TTS_WORKFLOW_ID) || workflows[0];
@@ -869,8 +871,8 @@ export async function executeTtsWorkflow(workflow, {
           pitch: Number(d.pitch) || 1,
           emotion: d.emotion || '自然',
           format: d.format || 'wav',
-          stability: Number(d.stability) ?? 0.5,
-          similarityBoost: Number(d.similarityBoost) ?? 0.8,
+          stability: Number.isFinite(Number(d.stability)) ? Number(d.stability) : 0.5,
+          similarityBoost: Number.isFinite(Number(d.similarityBoost)) ? Number(d.similarityBoost) : 0.8,
           temperature: Number(d.temperature) || 1,
           topK: Number(d.topK) || 15,
           topP: Number(d.topP) || 1

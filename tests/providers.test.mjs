@@ -5,8 +5,8 @@ import { once } from 'node:events';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { server } from '../server.mjs';
-import { resolveUnpackedZipPath } from '../plugins/galgame-unpacker/desktop-unpack.mjs';
-import { generateText, streamText, generateTextWithMcpTools, generateImage, generateImages, processImageExternal, generateSpeech, processAudioExternal } from '../src/providers.js';
+import { withFileServer } from './isolated-server.mjs';
+import { listModels, generateText, streamText, generateTextWithMcpTools, generateImage, generateImages, processImageExternal, generateSpeech, processAudioExternal } from '../src/providers.js';
 const config = { protocol: 'openai', baseUrl: 'https://provider.example/v1', model: 'test-model', apiKey: 'test-only-placeholder' };
 const messages = [{ role: 'system', content: 'system' }, { role: 'user', content: 'hello' }];
 const json = obj => new Response(JSON.stringify(obj), { headers: { 'content-type': 'application/json' } });
@@ -17,6 +17,91 @@ test('OpenAI chat adapter transmits model, system context, temperature and crede
     const body = JSON.parse(options.body); assert.equal(body.model, 'test-model'); assert.equal(body.temperature, 0.9); assert.deepEqual(body.messages, messages); return json({ choices: [{ message: { content: 'response' } }] });
   }); assert.equal(result, 'response');
 });
+test('retry only safe lookups and respect gateway cooldowns and cancellation', async () => {
+  let attempts = 0;
+  const get = async (_url, opts) => {
+    assert.equal(opts.method, 'GET');
+    if (++attempts < 3) return new Response('', { status: 503, headers: { 'Retry-After':'0' } });
+    return json({ data: [{ id: 'available' }] });
+  };
+  assert.deepEqual((await listModels(config, null, get)).models, ['available']);
+  assert.equal(attempts, 3);
+  for (const status of [400, 404, 429, 503]) {
+    let submitted = 0;
+    await assert.rejects(generateText(config, messages, {}, null, async () => {
+      submitted++;
+      return new Response('overloaded', { status });
+    }), new RegExp('HTTP ' + status));
+    assert.equal(submitted, 1);
+  }
+  for (const retryAfter of ['60',new Date(Date.now()+60000).toUTCString()]) {
+    let count=0;
+    await assert.rejects(listModels(config, undefined, async () => {
+      count++;
+      return new Response('',{status:429,headers:{'Retry-After':retryAfter}});
+    }),/429/);
+    assert.equal(count,1);
+  }
+  const controller=new AbortController();
+  let queries=0;
+  const pending=listModels(config,controller.signal,async () => {
+    queries++;
+    return new Response('',{status:503});
+  });
+  setTimeout(()=>controller.abort(),5);
+  await assert.rejects(pending,{name:'AbortError'});
+  assert.equal(queries,1);
+});
+
+test('streaming stops with a clear error once the answer exceeds the 4 MB text ceiling', async () => {
+  const payload = 'x'.repeat(4 * 1024 * 1024 + 16);
+  const chunk = `data: ${JSON.stringify({ choices: [{ delta: { content: payload } }] })}\n\n`;
+  await assert.rejects(() => streamText(config, messages, {}, null, () => {}, async () =>
+    new Response(chunk, { headers: { 'content-type': 'text/event-stream; charset=utf-8' } })), /流式响应内容过大/);
+});
+
+test('explicit model truncation and filtering never commit partial text across adapters', async () => {
+  const cases = [
+    ['openai', { choices: [{ message: { content: '半句' }, finish_reason:'length' }] }],
+    ['openai', { choices: [{ message: { content: '半句' }, finish_reason:'content_filter' }] }],
+    ['openai-responses', { status: 'incomplete', output_text:'半句', incomplete_details: { reason:'max_output_tokens' } }],
+    ['gemini', { candidates: [{ content: { parts: [{ text:'半句' }] }, finishReason: 'MAX_TOKENS' }] }],
+    ['anthropic', { content: [{ type:'text', text:'半句' }], stop_reason:'max_tokens' }]
+  ];
+  for (const [protocol, incomplete] of cases) {
+    const c = { ...config, protocol }, reply = async () => json(incomplete);
+    await assert.rejects(generateText(c, messages, {}, null, reply), /截断|未能完成/);
+    await assert.rejects(streamText(c, messages, {}, null, () => assert.fail(), reply), /截断|未能完成/);
+    const event = protocol === 'anthropic' ? { type:'message_delta', delta:{stop_reason:'max_tokens'} } : incomplete;
+    await assert.rejects(streamText(c, messages, {}, null, () => {}, async () =>
+      new Response('data: '+JSON.stringify(event)+'\n\ndata: [DONE]\n\n')), /截断|未能完成/);
+  }
+});
+
+test('Gemini thought blocks are not displayed as character speech', async () => {
+  const c={...config, protocol:'gemini'};
+  const data={ candidates:[{content:{parts:[{thought:true,text:'过程'},{text:'台词'}]},finishReason:'STOP'}] };
+  assert.equal(await generateText(c,messages,{},null,async()=>json(data)),'台词');
+  assert.equal(await streamText(c,messages,{},null,()=>{},async()=>new Response('data: '+JSON.stringify(data))),'台词');
+});
+
+test('MCP does not execute malformed or truncated tool calls, even if a response contains text', async () => {
+  const tools = [{ toolName:'act', invoke(){ invoked++; } }];
+  let invoked=0;
+  for (const args of ['{"x":','[]','false','null']) {
+    let rounds=0;
+    const value=await generateTextWithMcpTools(config,messages,{},tools,null,null,async (_,o)=>{
+      if (rounds++===0) return json({choices:[{message:{tool_calls:[{id:'1',function:{name:'act',arguments:args}}]}}]});
+      assert.match(JSON.parse(o.body).messages.at(-1).content,/未执行/);
+      return json({choices:[{message:{content:'跳过'}}]});
+    });
+    assert.equal(value,'跳过');
+  }
+  const partial = {finish_reason:'length',message:{content:'半句',tool_calls:[{id:'1',function:{name:'act',arguments:'{}'}}]}};
+  await assert.rejects(generateTextWithMcpTools(config,messages,{},tools,null,null,async()=>json({choices:[partial]})),/截断/);
+  assert.equal(invoked,0);
+});
+
 test('Anthropic adapter moves system out of messages and uses API version headers', async () => {
   const text = await generateText({ ...config, protocol: 'anthropic' }, messages, {}, null, async (url, o) => { assert.match(url, /\/messages$/); assert.equal(o.headers['anthropic-version'], '2023-06-01'); const p = JSON.parse(o.body); assert.equal(p.system, 'system'); assert.equal(p.messages.length, 1); return json({ content: [{ type: 'text', text: 'claude' }] }); }); assert.equal(text, 'claude');
 });
@@ -147,6 +232,17 @@ test('HTTP boundary: static files, same-origin enforcement and complete local pr
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
   t.after(async () => { await Promise.all([new Promise(r => server.close(r)), new Promise(r => upstream.close(r))]); });
   const page = await fetch(root, { headers: { Host: host } }); assert.equal(page.status, 200); assert.match(await page.text(), /gAlgame/);
+  const health = await (await fetch(root + '/api/health')).json();
+  assert.match(health.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(page.headers.get('x-webui-version'), health.version);
+  const etag = page.headers.get('etag');
+  assert.ok(etag);
+  const cached = await fetch(root, { headers: { 'If-None-Match': etag } });
+  assert.equal(cached.status, 304);
+  assert.equal(await cached.text(), '');
+  const changed = await fetch(root, { method: 'HEAD', headers: { 'If-None-Match': '"old"' } });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.headers.get('content-length'), page.headers.get('content-length'));
   const presetFont = await fetch(root + '/assets/fonts/loli.ttf', { headers: { Host: host } });
   assert.ok([200, 404].includes(presetFont.status));
   if (presetFont.ok) {
@@ -171,24 +267,24 @@ test('HTTP boundary: static files, same-origin enforcement and complete local pr
   assert.equal(traversalRead.status, 400);
   const traversalDelete = await fetch(root + '/api/unpack/local-delete', { ...unpackOptions, body: JSON.stringify({ name: '../package.json' }) });
   assert.equal(traversalDelete.status, 400);
-  const sampleZip = '__test_pkg_mgr__.zip';
-  const renamedZip = '__test_pkg_mgr_renamed__.zip';
-  await mkdir(path.dirname(resolveUnpackedZipPath(sampleZip)), { recursive: true });
-  await writeFile(path.join(path.dirname(resolveUnpackedZipPath(sampleZip)), sampleZip), Buffer.from('PK\x05\x06' + '\x00'.repeat(18), 'latin1'));
-  try {
-    const renRes = await fetch(root + '/api/unpack/local-rename', { ...unpackOptions, body: JSON.stringify({ name: sampleZip, nextName: renamedZip }) });
-    assert.equal(renRes.status, 200);
-    assert.equal((await renRes.json()).name, renamedZip);
-    const delRes = await fetch(root + '/api/unpack/local-delete', { ...unpackOptions, body: JSON.stringify({ name: renamedZip }) });
-    assert.equal(delRes.status, 200);
-    assert.equal((await delRes.json()).deleted, renamedZip);
-  } finally {
-    await fetch(root + '/api/unpack/local-delete', { ...unpackOptions, body: JSON.stringify({ name: sampleZip }) }).catch(() => {});
-    await fetch(root + '/api/unpack/local-delete', { ...unpackOptions, body: JSON.stringify({ name: renamedZip }) }).catch(() => {});
-  }
   assert.equal((await fetch(root + '/api/unpack/game', unpackOptions)).status, 400);
   const invalid = await fetch(root + '/api/chat', { method: 'POST', headers, body: '{oops' }); assert.equal(invalid.status, 400);
 });
+
+test('local package management writes to a disposable library', () => withFileServer(async ({ root, origin }) => {
+  const unpackOptions = { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' } };
+  const sampleZip = '__test_pkg_mgr__.zip';
+  const renamedZip = '__test_pkg_mgr_renamed__.zip';
+  const out = path.join(root, 'dist', 'unpacked');
+  await mkdir(out, { recursive: true });
+  await writeFile(path.join(out, sampleZip), Buffer.from('PK\x05\x06' + '\x00'.repeat(18), 'latin1'), { flag: 'wx' });
+  const renRes = await fetch(origin + '/api/unpack/local-rename', { ...unpackOptions, body: JSON.stringify({ name: sampleZip, nextName: renamedZip }) });
+  assert.equal(renRes.status, 200);
+  assert.equal((await renRes.json()).name, renamedZip);
+  const delRes = await fetch(origin + '/api/unpack/local-delete', { ...unpackOptions, body: JSON.stringify({ name: renamedZip }) });
+  assert.equal(delRes.status, 200);
+  assert.equal((await delRes.json()).deleted, renamedZip);
+}));
 
 test('generateImages supports multi-image count, custom-http JSON templates, and external image post-processing', async () => {
   const multi = await generateImages({ ...config, protocol: 'openai', count: 2, size: '1024x1536' }, 'two poses', [], null, async (url, o) => {

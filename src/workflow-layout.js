@@ -3,6 +3,16 @@ export const WORKFLOW_NODE_HEIGHT = 104;
 export const MIN_WORKFLOW_ZOOM = 0.16;
 export const MAX_WORKFLOW_EDGE_LABEL = 60;
 
+export function normalizeWorkflowViewport(raw, minZoom = MIN_WORKFLOW_ZOOM) {
+  const number = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
+  const width = number(raw?.canvasWidth, 0), height = number(raw?.canvasHeight, 0);
+  return {
+    x: number(raw?.x, 0), y: number(raw?.y, 0),
+    zoom: Math.min(1.8, Math.max(minZoom, number(raw?.zoom, 1))),
+    ...(width > 0 && height > 0 && { canvasWidth: width, canvasHeight: height })
+  };
+}
+
 export function workflowConnectionSource(event, shell) {
   const direct = event.target.closest('.rf-handle-source');
   if (direct || event.pointerType !== 'touch') return direct;
@@ -120,4 +130,14 @@ export function fitWorkflowViewport(nodes, width, height) {
     y: Math.round((height - spanY * zoom) / 2 - minY * zoom),
     zoom
   };
+}
+
+export function workflowDragEdges(workflow, canvas, nodeId) {
+  const connected = workflow.edges.filter(edge => edge.source === nodeId || edge.target === nodeId);
+  const nodes = new Map(workflow.nodes.map(node => [node.id, node]));
+  return connected.map(edge => ({
+    source: nodes.get(edge.source),
+    target: nodes.get(edge.target),
+    group: canvas.querySelector(`.rf-edge-group[data-edge-id="${CSS.escape(edge.id)}"]`)
+  })).filter(edge => edge.source && edge.target && edge.group);
 }

@@ -184,12 +184,26 @@ const requiredApkEntries = [
   'assets/web/src/game-media.js',
   'assets/web/src/tts-workflow.js',
   'assets/web/src/tts-workflow-canvas.js',
+  'assets/web/src/archive-worker.js',
+  'assets/web/src/card-identity.js',
+  'assets/web/src/game-install.js',
+  'assets/web/src/local-config.js',
+  'assets/web/src/model-picker.js',
+  'assets/web/src/motion.js',
+  'assets/web/src/package-workflows.js',
+  'assets/web/src/stream-events.js',
   'assets/web/src/workflow-layout.js',
   'assets/web/src/workflow-touch.js',
   'assets/web/src/voice-rules.js',
   'assets/web/assets/third-party-notices.txt',
+  'assets/web/assets/bundled-fonts/google-sans-flex.woff2',
+  'assets/web/assets/bundled-fonts/noto-serif-sc.woff2',
+  ...(existsSync(path.join(ROOT, 'assets', 'fonts', 'loli.ttf')) ? ['assets/web/assets/fonts/loli.ttf'] : []),
   ...browserPluginEntries.map(entry => `assets/web/${entry}`)
 ];
+if (!apkEntries.includes('assets/web/assets/fonts/loli.ttf')) {
+  console.warn('[build:apk] 本地未提供 assets/fonts/loli.ttf，萝莉体需由用户自行导入');
+}
 for (const reqEntry of requiredApkEntries) {
   if (!apkEntries.includes(reqEntry)) {
     throw new Error(`APK 缺少必需条目：${reqEntry}`);

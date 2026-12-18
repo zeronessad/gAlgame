@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
-import { callMcpTool, listMcpTools } from '../../src/providers.js';
+import { callMcpTool, listMcpTools, reserveToolName } from '../../src/providers.js';
 import { callStdioMcpTool, listStdioMcpTools } from './stdio-client.mjs';
 import { packGameZip, unpackGameZip, validateGame } from '../../src/story-graph.js';
 import { packPluginZip, validatePluginManifest } from '../../src/plugins.js';
@@ -69,7 +69,16 @@ const TOOLS = [
         text: { type: 'string', description: '结构化剧情正文（当未提供 replyText 时用于组装 JSON）' },
         mood: { type: 'string', description: '角色表情 / 情绪标签' },
         action: { type: 'string', description: '角色动作或状态标签' },
+        chapter: { type: 'string', description: '当前章节' },
         scene: { type: 'string', description: '当前场景名' },
+        present: { type: 'array', items: { type: 'string' }, maxItems: 3, description: '在场角色姓名' },
+        witnesses: { type: 'array', items: { type: 'string' }, maxItems: 12, description: '实际见证者 ID' },
+        branchImpact: { type: 'string', enum: ['minor', 'major'], description: '普通插话用 minor，改变因果的分支用 major' },
+        decisionPoint: { type: 'boolean', description: '仅在必须由玩家决定的关键分歧上设为 true' },
+        newFlags: { type: 'array', items: { type: 'object' }, maxItems: 2, description: '需要跟踪的新数值' },
+        newEndings: { type: 'array', items: { type: 'object' }, maxItems: 1, description: '新路线的未来结局条件' },
+        independentEnding: { type: ['object', 'null'], properties: { title: { type: 'string' }, description: { type: 'string' } },
+          description: '只在已登记的独立结局确实达成时提交准确名称' },
         bg: { type: 'string', description: '建议切换的背景名称或引用' },
         choices: { type: 'array', description: '后续分支选项数组（每项可为字符串或 { text, delta }）', items: {} },
         delta: { type: 'object', description: '世界书数值变量变化量' },
@@ -347,15 +356,17 @@ function buildFinalReplyText(args = {}) {
       speaker: typeof args.speaker === 'string' ? args.speaker : '',
       text: args.text
     };
-    if (typeof args.mood === 'string' && args.mood) payload.mood = args.mood;
-    if (typeof args.action === 'string' && args.action) payload.action = args.action;
-    if (typeof args.scene === 'string' && args.scene) payload.scene = args.scene;
-    if (typeof args.bg === 'string' && args.bg) payload.bg = args.bg;
-    if (Array.isArray(args.choices)) payload.choices = args.choices;
+    for (const key of ['mood','action','scene','bg','chapter','memory','endingId','rejoinCanonNodeId']) {
+      if (typeof args[key] === 'string' && args[key]) payload[key] = args[key];
+    }
+    for (const key of ['present','witnesses','newFlags','newEndings']) {
+      if (Array.isArray(args[key])) payload[key] = args[key];
+    }
+    if (Array.isArray(args.choices)) payload.choices = args.choices.map(c => typeof c === 'string' ? { text:c } : c);
     if (args.delta && typeof args.delta === 'object' && !Array.isArray(args.delta)) payload.delta = args.delta;
-    if (typeof args.memory === 'string' && args.memory) payload.memory = args.memory;
-    if (typeof args.endingId === 'string' && args.endingId) payload.endingId = args.endingId;
-    if (typeof args.rejoinCanonNodeId === 'string' && args.rejoinCanonNodeId) payload.rejoinCanonNodeId = args.rejoinCanonNodeId;
+    if (['minor','major'].includes(args.branchImpact)) payload.branchImpact = args.branchImpact;
+    if (typeof args.decisionPoint === 'boolean') payload.decisionPoint = args.decisionPoint;
+    if (typeof args.independentEnding === 'object' && !Array.isArray(args.independentEnding)) payload.independentEnding = args.independentEnding;
     return JSON.stringify(payload);
   }
   throw new Error('请提供 replyText 或 text 字段作为对话回复内容');
@@ -494,9 +505,7 @@ export function createMcpBridge({ rootDir, getPort }) {
         if (disabled.has(t.name)) continue;
         if (out.length >= 24) return out;
         const prefix = String(srv.id || 'ext').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 16);
-        let safeName = `ext_${prefix}_${String(t.name).replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 60);
-        while (used.has(safeName)) safeName = `${safeName.slice(0, 56)}_${used.size}`;
-        used.add(safeName);
+        const safeName = reserveToolName(`ext_${prefix}_${t.name}`, used);
         out.push({
           safeName,
           serverId: srv.id,

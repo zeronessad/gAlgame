@@ -4,6 +4,20 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "Google Sans Flex";
+  src: url("/assets/bundled-fonts/google-sans-flex.woff2") format("woff2");
+  font-weight: 100 1000;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Noto Serif SC";
+  src: url("/assets/bundled-fonts/noto-serif-sc.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: swap;
+}
+
 :root {
   --accent: #1a73e8;
   --ui-blur-limit: 24px;
@@ -46,8 +60,8 @@
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --t-fast: 150ms;
-  --t-ui: 240ms;
+  --t-fast: 180ms;
+  --t-ui: 280ms;
   color-scheme: light;
 }
 
@@ -684,6 +698,11 @@ input[type="file"]::file-selector-button:hover { background: var(--surface-hover
 .text-btn .icon {
   width: 15px;
   height: 15px;
+}
+
+/* Avoid horizontal title shifts between long and short desktop pages. */
+@media (hover: hover) and (pointer: fine) {
+  html { scrollbar-gutter: stable; }
 }
 
 /* Main Content Area */
@@ -2305,8 +2324,8 @@ input[type="range"] {
 /* Theme Page */
 .theme-page {
   display: grid;
-  grid-template-columns: minmax(290px, 0.9fr) minmax(380px, 1.35fr);
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(12px, 2vw, 24px);
   align-items: start;
 }
 
@@ -2362,6 +2381,10 @@ input[type="range"] {
   color: var(--muted);
 }
 
+input[type="range"][data-theme] {
+  touch-action: pan-y;
+}
+
 .theme-range {
   display: block;
   margin-bottom: 12px;
@@ -2399,36 +2422,50 @@ input[type="range"] {
 
 .theme-preview {
   position: sticky;
-  top: 88px;
+  top: calc(72px + env(safe-area-inset-top, 0px));
   border-radius: var(--radius-xl);
   overflow: hidden;
-  aspect-ratio: 1.25;
   border: 1px solid var(--border);
   box-shadow: var(--shadow-sm);
+  background: var(--surface);
+  min-width: 0;
 }
 
-.theme-preview > img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: 62% center;
+.theme-page-editor {
+  min-width: 0;
+}
+
+.theme-preview-header {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.theme-preview-header h2 {
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.theme-preview-scene {
+  position: relative;
+  display: grid;
+  align-items: end;
+  min-height: clamp(140px, 37dvh, 320px);
+  padding: 12px;
+  background: linear-gradient(155deg, var(--ground) 15%, color-mix(in srgb, var(--accent) 18%, var(--ground)));
 }
 
 .theme-preview .dialogue-box {
+  position: relative;
   cursor: default;
+  inset: auto;
+  max-height: none;
+  padding: 10px 14px;
+  border-radius: var(--dialogue-radius);
 }
 
-.preview-caption {
-  position: absolute;
-  top: 16px;
-  left: 16px;
-  padding: 6px 12px;
-  border-radius: var(--radius-pill);
-  background: rgba(18, 19, 23, 0.7);
-  backdrop-filter: blur(min(var(--ui-blur-limit), 10px));
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 450;
+.theme-preview .dialogue-box p {
+  font-size: var(--dialogue-size);
+  min-height: 1.82em;
 }
 
 /* Stories Library */
@@ -3158,11 +3195,11 @@ dialog#modal::backdrop {
 dialog#modal[open] {
   display: flex;
   flex-direction: column;
-  animation: modal-arrive 300ms var(--ease-out);
+  animation: modal-arrive 340ms var(--ease-out);
 }
 
 @keyframes modal-arrive {
-  from { opacity: 0; transform: translateY(9px); }
+  from { opacity: 0.15; transform: translateY(5px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
@@ -3181,7 +3218,7 @@ dialog#modal[open] {
     animation: none;
     opacity: 1;
     transform: translateY(0);
-    transition-duration: 300ms;
+    transition-duration: 340ms;
     transition-timing-function: var(--ease-out);
   }
 
@@ -3189,13 +3226,13 @@ dialog#modal[open] {
 
   dialog#modal::backdrop {
     opacity: 0;
-    transition: opacity 200ms ease-out, display 200ms allow-discrete, overlay 200ms allow-discrete;
+    transition: opacity 300ms ease-out, display 340ms allow-discrete, overlay 340ms allow-discrete;
   }
 
   dialog#modal[open]::backdrop { opacity: 1; }
 
   @starting-style {
-    dialog#modal[open] { opacity: 0; transform: translateY(9px); }
+    dialog#modal[open] { opacity: 0.15; transform: translateY(5px); }
     dialog#modal[open]::backdrop { opacity: 0; }
   }
 }
@@ -3862,12 +3899,8 @@ dialog#modal[open] {
   }
   .story-library,
   .settings-section,
-  .theme-page,
   .world-columns {
     grid-template-columns: 1fr;
-  }
-  .theme-preview {
-    position: static;
   }
 }
 
@@ -4689,6 +4722,17 @@ dialog#modal[open] {
   }
 
   #app.sidebar-collapsed { grid-template-columns: var(--sidebar-rail) minmax(0, 1fr); }
+  #app.rail-shifting { transition-property: none; }
+  #app.rail-shifting .sidebar { width: var(--sidebar-expanded); }
+  /* The moving edge reveals the labels as a group. Avoid repainting every
+     individual label and button beneath that animation. */
+  #app.rail-shifting .sidebar :is(.brand-lockup, .sidebar-label, .nav-section-title, .sidebar-quote, .local-user-meta, .local-indicator) {
+    transition: none;
+  }
+  #app.rail-shifting .sidebar :is(.nav-item, .sidebar-collapse-inner, .local-user) {
+    transition-property: transform, opacity;
+  }
+  #app.rail-shifting .main-content { will-change: transform; }
   .icon-btn.mobile-menu-btn { display: none; }
 
   .sidebar {
@@ -5018,7 +5062,6 @@ html, body {
     right: 10px;
     bottom: 10px;
     padding: 12px 13px;
-    border-radius: 14px;
     max-height: 58%;
     overflow-y: auto;
   }
@@ -6741,9 +6784,56 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
   filter: none;
 }
 
-.native-android .stage-actor {
-  transition: none;
+/* Avoid a backdrop sampling pass per library thumbnail while navigating. */
+.native-android .cover-card-badge,
+.native-android .scene-thumbnail > span {
+  backdrop-filter: none;
 }
+.native-android .cover-card-badge:not(.is-active) {
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+}
+.native-android .cover-card { contain: layout paint; }
+.native-android .dialogue-opacity-ctrl { white-space: nowrap; }
+
+.native-android .stage-actor {
+  transition: opacity 260ms var(--ease-out), transform 290ms var(--ease-out);
+}
+
+/* Fade the selection layer without repainting the icon or changing the
+   button width. Hit areas, title text and scroll positions stay fixed. */
+.sidebar .nav-item {
+  position: relative;
+  isolation: isolate;
+  border: 1px solid transparent;
+  transition: color 230ms var(--ease-out), transform 180ms var(--ease-out);
+}
+
+.sidebar .nav-item::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--surface);
+  border-radius: inherit;
+  opacity: 0;
+  transform: scale(.95);
+  transition: opacity 240ms var(--ease-out), transform 280ms var(--ease-out);
+}
+
+.sidebar .nav-item.active {
+  background: transparent;
+  border-color: var(--border);
+}
+
+.sidebar .nav-item.active::before {
+  opacity: 1;
+  transform: none;
+}
+
+.native-android :is(.btn, .icon-btn, .nav-item, .mobile-nav-tab, .rf-controls button) {
+  touch-action: manipulation;
+}
+
 
 .native-android :is(.btn.quiet, .topbar, .dialogue-box, .stage-hud-pill, .stage-fullscreen-btn,
   .dialogue-insert-btn, .stage-inline-composer, .rf-floating-palette, .rf-controls) {
@@ -6756,8 +6846,32 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
   contain: paint;
 }
 
-.native-android :is(.stage-canvas, .stage .dialogue-box) {
-  transform: translateZ(0);
+/* The rail has a solid ground behind it. Blurring that ground on every
+   navigation frame is especially expensive at tablet pixel densities. Keep
+   the drawer's translateX and the fullscreen stage independent of these layers. */
+.native-android .topbar {
+  background: var(--ground);
+}
+
+.native-android .main-content {
+  overflow-anchor: none;
+}
+
+@media (min-width: 841px) and (min-height: 521px) {
+  .native-android .sidebar {
+    background: var(--ground);
+    backdrop-filter: none;
+  }
+  .native-android :is(.sidebar, .topbar, .main-content) {
+    contain: layout style;
+    transform: translateZ(0);
+  }
+  .native-android .topbar-left { transform: translateZ(0); }
+  .native-android #app .sidebar {
+    contain: strict;
+    backface-visibility: hidden;
+  }
+  .native-android .page-heading { isolation: isolate; }
 }
 
 .native-android .btn {
@@ -6768,6 +6882,36 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
   box-shadow: none;
 }
 
+.native-android .mobile-nav-tab {
+  position: relative;
+  isolation: isolate;
+  transition: transform 180ms var(--ease-out);
+}
+
+.native-android .mobile-nav-tab::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--accent-soft);
+  opacity: 0;
+  transition: opacity 260ms var(--ease-out);
+}
+
+.native-android .mobile-nav-tab.active {
+  background: transparent;
+  font-weight: 500;
+}
+
+.native-android .mobile-nav-tab.active::before {
+  opacity: 1;
+}
+
+.native-android .mobile-nav-tab:active {
+  transform: scale(0.98);
+}
+
 .native-android .rf-node {
   transition-property: border-color;
 }
@@ -6775,7 +6919,7 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
 /* Keep touch layouts independent of desktop column widths and toolbars. */
 @media (max-width: 900px) and (orientation: portrait) {
   .native-android :is(.play-layout, .inspector, .rf-studio-body, .model-columns,
-    .settings-section, .theme-page, .world-columns, .char-direct-chat-layout) {
+    .settings-section, .world-columns, .char-direct-chat-layout) {
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
@@ -8153,9 +8297,146 @@ dialog.game-dialog { background: var(--surface); backdrop-filter: none; }
   margin-top: 10px;
   white-space: pre-wrap;
 }
-@media (max-width: 850px) {
-  .model-columns { grid-template-columns: minmax(0, 1fr); }
-}
 @media (max-width: 450px) {
   .model-columns .form-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Preserve the reading order when paired workspace panels stack. */
+@media (orientation: portrait) and (min-width: 560px) and (max-width: 1024px) {
+  .cover-card-grid:not(.char-cover-grid) {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 252px), 1fr));
+    gap: 16px;
+  }
+  .theme-page-editor .theme-editor,
+  .theme-page-editor .theme-font-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 22px;
+  }
+  .theme-page-editor .theme-editor > :not(.theme-range),
+  .theme-page-editor .theme-font-controls .inline-actions {
+    grid-column: 1 / -1;
+  }
+  .theme-page-editor .color-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin-top: 0;
+  }
+  .theme-page-editor .theme-range input {
+    width: 100%;
+    min-height: 30px;
+    margin: 0;
+  }
+  .theme-page-editor .theme-range > span {
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .theme-page-editor .theme-font-controls .field { min-width: 0; }
+  .theme-page-editor .theme-font-controls select { max-width: 100%; }
+  .theme-page-editor.panel { padding: 18px 20px; }
+  .theme-page-editor .theme-font-controls { padding-bottom: 0; }
+  .theme-page-editor .theme-editor > .inline-actions { margin-top: 12px; }
+}
+@media (orientation: portrait) and (max-width: 840px) {
+  .native-android .mobile-bottom-nav {
+    contain: layout paint;
+    box-shadow: none;
+  }
+  .main-content { padding-bottom: 16px; }
+  .topbar { flex-shrink: 0; }
+  .cover-card-actions .btn { min-height: 40px; }
+  .rf-studio-body > * { min-width: 0; }
+  .rf-inspector-head { flex-wrap: wrap; }
+  .rf-inspector { padding: 16px; }
+  .theme-page-editor { overscroll-behavior-y: contain; }
+}
+@media (pointer: coarse) {
+  .play-footnote-hint { display: none; }
+  .cover-card:hover { transform: none; }
+}
+@media (orientation: portrait), (max-width: 680px) {
+  :is(.play-layout, .settings-section, .theme-page, .world-columns, .char-direct-chat-layout,
+    .rf-studio-body, .model-columns, .story-cover) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rf-inspector {
+    height: auto;
+    max-height: none;
+  }
+  .app-body:has(> .main-content > .theme-page) {
+    height: 100dvh;
+  }
+  .app-body:has(> .main-content > .theme-page) > :is(.topbar, .app-footer) {
+    flex-shrink: 0;
+  }
+  .main-content:has(> .theme-page) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .main-content:has(> .theme-page) > .page-heading {
+    flex-shrink: 0;
+  }
+  .theme-page {
+    flex: 1;
+    grid-template-rows: minmax(0, 1fr) auto;
+    align-items: stretch;
+    min-height: 300px;
+  }
+  .theme-page-editor {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .theme-preview {
+    position: relative;
+    top: auto;
+  }
+  .theme-preview-scene {
+    min-height: clamp(96px, 14dvh, 156px);
+  }
+}
+
+/* Short split-screen windows need room for both the controls and live sample. */
+@media (orientation: landscape) and (min-width: 520px) and (max-width: 680px) {
+  .theme-page {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    align-items: start;
+    min-height: 0;
+    gap: 12px;
+  }
+  .theme-page-editor.panel { padding: 14px; height: 100%; }
+  .theme-page-editor .color-grid { grid-template-columns: minmax(0, 1fr); }
+  .theme-preview-header { padding: 6px 10px; }
+  .theme-preview-scene { padding: 8px; }
+  .theme-preview .dialogue-box { padding: 8px 10px; }
+  .main-content:has(> .theme-page) > .page-heading { margin-bottom: 10px; }
+}
+@media (max-height: 520px) and (max-width: 519px) {
+  .theme-page { min-height: 228px; gap: 8px; }
+  .theme-preview .dialogue-box { padding: 6px 10px; }
+  .theme-preview-header { padding: 5px 10px; }
+  .theme-preview-scene { min-height: 72px; padding: 6px; }
+}
+
+@media (orientation: landscape) and (min-width: 681px) and (max-width: 1040px) {
+  .settings-section { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.4fr); }
+  :is(.world-columns, .model-columns) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  :is(.play-layout, .rf-studio-body) { grid-template-columns: minmax(0, 1fr) minmax(204px, 30%); }
+  .char-direct-chat-layout { grid-template-columns: minmax(150px, 26%) minmax(0, 1fr); }
+  .story-cover { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+  .inspector, .char-chat-portrait-panel { display: flex; flex-direction: column; align-items: stretch; }
+  .rf-inspector { max-height: clamp(240px, 72dvh, 460px); }
+}
+
+model-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+model-picker > :is(input,select) { grid-column: 1; grid-row: 1; text-overflow: ellipsis; }
+model-picker > button { grid-column: 2; grid-row: 1; }
+model-picker > small { grid-column: 1 / -1; }
+model-picker > [hidden], model-picker > small:empty { display: none !important; }
+model-picker [aria-busy="true"] { color: var(--accent); opacity: .65; }

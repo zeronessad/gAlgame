@@ -1,4 +1,4 @@
-import { checkEnding, clone, isValidStoryFlagKey, resolveStoryFlagKey, uid } from './engine.js';
+import { checkEnding, clone, isValidStoryFlagKey, pushStageCheckpoint, resolveStoryFlagKey, uid } from './engine.js';
 import { advanceReplay, replayNode, startReplay, visibleChoices } from './story-graph.js';
 import { replaceProtagonistNamesInText, resolveProtagonistSpeaker } from './game-session.js';
 import { conditionTargets, TIMELINE_OPERATORS } from './story-studio.js';
@@ -178,9 +178,7 @@ export function stepTimelineRun(state, game, choiceIndex) {
   refreshTimelineChoices(state, game);
   const cursor = advanceReplay(game, story.sourceReplay, choiceIndex);
   if (!cursor) return false;
-  const { checkpoints, ...before } = story;
-  checkpoints.push(clone(before));
-  if (checkpoints.length > 48) checkpoints.shift();
+  pushStageCheckpoint(story);
   const choice = story.choices[choiceIndex];
   if (choice) story.history.push({ role: 'user', content: choice.text });
   story.turn++;

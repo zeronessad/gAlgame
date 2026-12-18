@@ -1,6 +1,59 @@
 // Protocol adapters work both in server.mjs (Node.js) and in the standalone Android APK WebView via local loopback proxy.
+import { signalWithTimeout } from './request-signal.js';
+
 const MAX_RESPONSE = 48 * 1024 * 1024;
+import { readJsonEvents, STREAM_LIMIT, checkStreamSize } from './stream-events.js';
 const UTF8_DECODER = new TextDecoder('utf-8');
+
+// Transient upstream failures worth one more attempt. Client errors (400/401/403/404,
+// model not found, bad key) are never retried: they cannot succeed on a replay.
+const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+const RETRY_ATTEMPTS = 2;
+
+const abortError = () => Object.assign(new Error('请求已取消或超时'), { name: 'AbortError' });
+
+/** Resolve after ms, or reject as soon as the caller aborts. */
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const done = () => { signal?.removeEventListener?.('abort', onAbort); resolve(); };
+    const onAbort = () => { clearTimeout(timer); reject(abortError()); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+// Only repeat requests that cannot create or mutate upstream resources.
+// An interrupted POST may already have been accepted, even if the reply was lost.
+function retryDelay(attempt, response) {
+  const value = response?.headers?.get('retry-after')?.trim();
+  if (value) {
+    const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+    if (Number.isFinite(ms)) return Math.max(0, Math.ceil(ms));
+  }
+  return Math.min(4000, 300 * 2 ** attempt);
+}
+
+async function fetchWithRetry(url, options, fetcher, repeatable = /^(GET|HEAD)$/i.test(options.method || 'GET')) {
+  const { signal } = options;
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    let response;
+    try {
+      response = await fetcher(url, options);
+    } catch (error) {
+      if (!repeatable || !(error instanceof TypeError) || attempt >= RETRY_ATTEMPTS || signal?.aborted) throw error;
+      await sleep(retryDelay(attempt), signal);
+      continue;
+    }
+    if (!repeatable || attempt >= RETRY_ATTEMPTS || !RETRY_STATUS.has(response.status)) return response;
+    const delay = retryDelay(attempt, response);
+    // A long server cooldown should surface immediately, never retry before it expires.
+    if (delay > 30000) return response;
+    await response.body?.cancel().catch(() => {});
+    await sleep(delay, signal);
+  }
+}
 
 function concatBytes(chunks, totalSize) {
   if (typeof Buffer !== 'undefined') return Buffer.concat(chunks, totalSize);
@@ -39,16 +92,33 @@ function base(config) {
   return url.href.replace(/\/$/, '');
 }
 const headers = config => ({ 'Content-Type': 'application/json', ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}) });
-export async function readLimited(response) {
-  if (Number(response.headers.get('content-length')) > MAX_RESPONSE) throw new Error('服务返回文件过大（上限 48 MB）');
-  const reader = response.body.getReader(); const chunks = []; let size = 0;
-  try { for (;;) { const { value, done } = await reader.read(); if (done) break; size += value.length; if (size > MAX_RESPONSE) throw new Error('服务返回内容过大（上限 48 MB）'); chunks.push(value); } }
-  finally { await reader.cancel().catch(() => {}); }
+export async function readLimited(response, limit = MAX_RESPONSE) {
+  const check = size => {
+    if (limit === STREAM_LIMIT) checkStreamSize(size);
+    if (size > limit) throw new Error('服务返回内容过大（上限 48 MB）');
+  };
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    check(Number(response.headers.get('content-length')));
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      check(size);
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
   return concatBytes(chunks, size);
 }
-async function request(url, options, signal, fetcher = fetch) {
-  const response = await fetcher(url, { ...options, signal: signal ?? AbortSignal.timeout(180000), redirect: 'error' });
-  const bytes = await readLimited(response);
+async function request(url, options, signal, fetcher = fetch, limit = MAX_RESPONSE) {
+  const response = await fetchWithRetry(url, { ...options, signal: signalWithTimeout(signal, 180000), redirect: 'error' }, fetcher);
+  const bytes = await readLimited(response, limit);
   if (!response.ok) {
     let message; try { const data = JSON.parse(decodeUtf8(bytes)); message = data.error?.message || data.detail || data.message; } catch {}
     throw new Error(`上游服务 HTTP ${response.status}${typeof message === 'string' ? `：${message.slice(0, 400)}` : '，请检查协议、地址、模型和密钥'}`);
@@ -57,15 +127,64 @@ async function request(url, options, signal, fetcher = fetch) {
   try { return JSON.parse(decodeUtf8(bytes)); } catch { throw new Error('服务返回了无效 JSON'); }
 }
 
+
+// Model discovery must stay on the configured origin, including custom gateways.
+export async function listModels(config, signal, fetcher = fetch) {
+  const url = new URL(base(config || {}));
+  const key = String(config.apiKey || '').trim();
+  const auth = {};
+  let path = url.pathname.replace(/\/+$/, '');
+  if (url.origin === 'https://token-plan.cn-beijing.maas.aliyuncs.com') {
+    path = '/compatible-mode/v1/models';
+  } else if (url.origin === 'https://dashscope.aliyuncs.com' && path.startsWith('/api/v1/services/')) {
+    path = '/compatible-mode/v1/models';
+  } else if (/\/sdapi\/v1(?:\/[^/]+)?$/.test(path)) {
+    path = path.replace(/\/sdapi\/v1.*$/, '/sdapi/v1/sd-models');
+  } else if (/\/api\/(chat|generate|tags)$/.test(path)) {
+    path = '/api/tags';
+  } else {
+    path = path.replace(/\/(chat\/completions|completions|responses|messages|embeddings|images\/(generations|edits)|audio\/speech|text-to-speech(?:\/[^/]+)?|models)$/,'');
+    if (!path) path = config.protocol === 'gemini' ? '/v1beta' : '/v1';
+    path += '/models';
+  }
+  url.pathname = path;
+  if (config.protocol === 'anthropic') {
+    auth['anthropic-version'] = '2023-06-01';
+    if (key) auth['x-api-key'] = key;
+  } else if (key) {
+    if (config.protocol === 'gemini') auth['x-goog-api-key'] = key;
+    else if (config.protocol === 'elevenlabs') auth['xi-api-key'] = key;
+    else auth.Authorization = 'Bearer ' + key;
+  }
+  const timeout = signalWithTimeout(signal, 12000);
+  const ids = new Set();
+  for (let page = 0; page < 10; page++) {
+    const data = await request(url.href, {method:'GET',headers:auth}, timeout, fetcher);
+    const rows = Array.isArray(data) ? data : data?.data ?? data?.models;
+    if (!Array.isArray(rows)) throw Error('接口未返回模型列表');
+    for (const row of rows) {
+      const value = typeof row === 'string' ? row : row?.id ?? row?.model_id ?? row?.model ?? row?.title ?? row?.name;
+      if (typeof value !== 'string') continue;
+      const id = value.trim().replace(/^models\//,'');
+      if (id && id.length <= 256 && !/[\x00-\x1f]/.test(id) && id !== key) ids.add(id);
+      if (ids.size >= 3000) return {models:[...ids]};
+    }
+    if (data.nextPageToken) url.searchParams.set('pageToken',data.nextPageToken);
+    else if (data.has_more && data.last_id && data.last_id !== url.searchParams.get('after')) url.searchParams.set('after',data.last_id);
+    else break;
+  }
+  return {models:[...ids]};
+}
+
 function auxiliaryRequest(config, endpoint, payload, signal, fetcher) {
   if (typeof config?.model !== 'string' || !config.model.trim() || config.model.length > 128) {
     throw new Error('请填写服务提供的模型 ID');
   }
-  const timeout = AbortSignal.timeout(Math.min(120, Math.max(5, Number(config.timeoutSeconds) || 15)) * 1000);
+  const timeoutMs = Math.min(120, Math.max(5, Number(config.timeoutSeconds) || 15)) * 1000;
   const body = JSON.stringify({ model: config.model.trim(), ...payload });
   if (new TextEncoder().encode(body).length > 128 * 1024) throw new Error('本次 API 请求内容过长');
   return request(endpoint, { method: 'POST', headers: headers(config), body },
-    signal ? AbortSignal.any([signal, timeout]) : timeout, fetcher);
+    signalWithTimeout(signal, timeoutMs), fetcher);
 }
 
 export async function generateEmbeddings(config, input, signal, fetcher = fetch) {
@@ -75,7 +194,12 @@ export async function generateEmbeddings(config, input, signal, fetcher = fetch)
   }
   const root = base(config || {});
   const endpoint = root.endsWith('/embeddings') ? root : root + '/embeddings';
-  const data = await auxiliaryRequest(config, endpoint, { input, encoding_format: 'float' }, signal, fetcher);
+  const data = await auxiliaryRequest(config, endpoint, { input, encoding_format: 'float' }, signal, fetcher).catch(error => {
+    if (new URL(endpoint).hostname === 'token-plan.cn-beijing.maas.aliyuncs.com' && /HTTP 404/.test(error.message)) {
+      throw new Error('当前 Token Plan 未提供此向量模型。请在向量工作流的向量 API 节点单独填写支持 embeddings 的地址、模型和密钥。');
+    }
+    throw error;
+  });
   if (!Array.isArray(data?.data) || data.data.length !== input.length) throw new Error('向量 API 返回的条数不符');
   const vectors = Array(input.length).fill(null);
   let dimensions;
@@ -136,32 +260,21 @@ export async function evaluateDecision(config, state, questions, signal, fetcher
 }
 
 async function parseMcpResponse(response, expectedId) {
-  const bytes = await readLimited(response);
-  const raw = decodeUtf8(bytes);
-  const ct = response.headers.get('content-type') || '';
-  if (ct.includes('text/event-stream')) {
-    const blocks = raw.split(/\r?\n/);
-    let candidate = null;
-    for (const line of blocks) {
-      if (!line.startsWith('data:')) continue;
-      const chunk = line.slice(5).trim();
-      if (!chunk || chunk === '[DONE]') continue;
-      try {
-        const msg = JSON.parse(chunk);
-        if (expectedId !== undefined && msg.id === expectedId) { candidate = msg; break; }
-        if (msg.result !== undefined || msg.error !== undefined) candidate = msg;
-      } catch {}
+  const match = data => (Array.isArray(data) ? data : [data]).find(msg =>
+    msg?.id === expectedId && (Object.hasOwn(msg, 'result') || Object.hasOwn(msg, 'error')));
+  let msg;
+  if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+    // Do not wait for EOF on a long-lived SSE connection.
+    for await (const event of readJsonEvents(response, STREAM_LIMIT, { rpc: true })) {
+      msg = match(event);
+      if (msg) break;
     }
-    if (!candidate) throw new Error('MCP SSE 响应中未包含有效的 JSON-RPC 结果');
-    if (candidate.error) throw new Error(`MCP 错误 (${candidate.error.code ?? 'unknown'})：${candidate.error.message || '调用失败'}`);
-    return candidate;
+  } else {
+    const bytes = await readLimited(response);
+    try { msg = match(JSON.parse(decodeUtf8(bytes))); }
+    catch { throw new Error('MCP 服务返回了无效 JSON'); }
   }
-  let parsed;
-  try { parsed = JSON.parse(raw); } catch { throw new Error('MCP 服务返回了无效 JSON'); }
-  const msg = Array.isArray(parsed)
-    ? (parsed.find(item => expectedId !== undefined && item?.id === expectedId) || parsed[0])
-    : parsed;
-  if (!msg || typeof msg !== 'object') throw new Error('MCP 响应格式无效');
+  if (!msg) throw new Error('MCP 未返回与当前请求 ID 匹配的结果');
   if (msg.error) throw new Error(`MCP 错误 (${msg.error.code ?? 'unknown'})：${msg.error.message || '调用失败'}`);
   return msg;
 }
@@ -177,13 +290,13 @@ async function mcpRpc(root, config, payload, sessionId = '', signal, fetcher = f
     ...(config.apiKey && !Object.keys(extraHdrs).some(k => k.toLowerCase() === 'authorization') ? { Authorization: `Bearer ${config.apiKey}` } : {}),
     ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {})
   };
-  const response = await fetcher(root, {
+  const response = await fetchWithRetry(root, {
     method: 'POST',
     headers: hdrs,
     body: JSON.stringify(payload),
     signal: signal ?? AbortSignal.timeout(180000),
     redirect: 'error'
-  });
+  }, fetcher, payload.method === 'tools/list');
   const nextSessionId = response.headers.get('mcp-session-id') || sessionId;
   if (!response.ok) {
     const bytes = await readLimited(response);
@@ -195,6 +308,7 @@ async function mcpRpc(root, config, payload, sessionId = '', signal, fetcher = f
     throw new Error(`MCP HTTP ${response.status}${typeof message === 'string' ? `：${message.slice(0, 400)}` : '，请检查 MCP 地址与鉴权设置'}`);
   }
   if (response.status === 202 || response.status === 204 || payload.id === undefined) {
+    await response.body?.cancel().catch(() => {});
     return { rpc: null, sessionId: nextSessionId };
   }
   return { rpc: await parseMcpResponse(response, payload.id), sessionId: nextSessionId };
@@ -232,9 +346,15 @@ function extractMcpToolText(result) {
   throw new Error('远程 MCP 工具未返回文本内容');
 }
 
+function outputLimit(options, config) {
+  // Explicitly blank means use the provider default. Anthropic requires a limit.
+  if (options.maxTokens === null && config.protocol !== 'anthropic') return undefined;
+  return Math.min(8192, Math.max(256, Number(options.maxTokens) || 1800));
+}
+
 function buildMcpToolArgs(toolDef, config, messages, options = {}) {
   const temperature = Math.min(2, Math.max(0, Number(options.temperature) || 0));
-  const maxTokens = Math.min(8192, Math.max(256, Number(options.maxTokens) || 1800));
+  const maxTokens = outputLimit(options, config);
   const topP = Number(options.topP) > 0 && Number(options.topP) <= 1 ? Number(options.topP) : undefined;
   const topK = Number.isInteger(Number(options.topK)) && Number(options.topK) > 0 && Number(options.topK) <= 1000 ? Number(options.topK) : undefined;
   const sampling = { temperature, maxTokens, topP, topK };
@@ -260,7 +380,7 @@ function buildMcpToolArgs(toolDef, config, messages, options = {}) {
   if (props && typeof props === 'object' && Object.keys(props).length) {
     const out = {};
     for (const key of Object.keys(props)) {
-      if (candidates[key] !== undefined) out[key] = candidates[key];
+      if (Object.hasOwn(candidates, key) && candidates[key] !== undefined) out[key] = candidates[key];
     }
     return out;
   }
@@ -274,6 +394,7 @@ function buildMcpToolArgs(toolDef, config, messages, options = {}) {
 
 export async function listMcpTools(config, signal, fetcher = fetch) {
   const root = base(config);
+  signal = signalWithTimeout(signal, Math.min(600, Math.max(5, Number(config?.mcpTimeout) || 30)) * 1000);
   const sessionId = await initializeMcpSession(root, config, signal, fetcher);
   const res = await mcpRpc(root, config, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, sessionId, signal, fetcher);
   const tools = Array.isArray(res.rpc?.result?.tools) ? res.rpc.result.tools : [];
@@ -289,7 +410,7 @@ export async function callMcpTool(config, toolName, args = {}, signal, fetcher =
   if (!name) throw new Error('请填写要调用的远程 MCP 工具名称');
   const root = base(config);
   const timeoutMs = Math.min(600, Math.max(5, Number(config?.mcpTimeout) || 30)) * 1000;
-  const effectiveSignal = signal ?? AbortSignal.timeout(timeoutMs);
+  const effectiveSignal = signalWithTimeout(signal, timeoutMs);
   const sessionId = await initializeMcpSession(root, config, effectiveSignal, fetcher);
   const callRes = await mcpRpc(root, config, {
     jsonrpc: '2.0',
@@ -305,7 +426,7 @@ async function callRemoteMcpTool(config, messages, options = {}, signal, fetcher
   if (!toolName) throw new Error('请填写要调用的远程 MCP 工具名称');
   const root = base(config);
   const timeoutMs = Math.min(600, Math.max(15, Number(config.mcpTimeout) || 180)) * 1000;
-  const effectiveSignal = signal ?? AbortSignal.timeout(timeoutMs);
+  const effectiveSignal = signalWithTimeout(signal, timeoutMs);
   const sessionId = await initializeMcpSession(root, config, effectiveSignal, fetcher);
   let toolDef = null;
   try {
@@ -368,6 +489,9 @@ function dialogueSampling(options, config, temperature) {
       return { ...(validP ? { top_p: p } : { temperature: Math.min(1, temperature) }), ...(validK && { top_k: k }) };
     }
     default: return {
+      ...(options.stageJson && config.protocol === 'openai' &&
+        ['api.deepseek.com', 'api.openai.com', 'token-plan.cn-beijing.maas.aliyuncs.com', 'dashscope.aliyuncs.com'].includes(new URL(config.baseUrl).hostname)
+        ? { response_format: { type: 'json_object' } } : {}),
       temperature, ...(validP && { top_p: p }),
       ...(config.protocol === 'openai' && validK && !/^https?:\/\/api\.openai\.com(?=[:/]|$)/i.test(config.baseUrl || '') && { top_k: k })
     };
@@ -384,6 +508,45 @@ function buildResponsesInput(conversation, system) {
   return conversation.length ? conversation.map(({ role, content }) => ({ role, content })) : [{ role: 'user', content: system }];
 }
 
+// A provider can deliver usable-looking text before its final event declares
+// truncation. Check the status before accepting it or executing tool calls.
+function checkGeneration(reply) {
+  if (!reply || typeof reply !== 'object') throw new Error('模型返回格式无效');
+  if (reply.error) throw new Error(String(reply.error.message || '模型服务返回错误').slice(0, 400));
+  const choice = reply.choices?.[0], candidate = reply.candidates?.[0];
+  const reason = choice?.finish_reason || reply.stop_reason || reply.delta?.stop_reason ||
+    candidate?.finishReason || reply.incomplete_details?.reason || reply.response?.incomplete_details?.reason;
+  if (['length','max_tokens','max_output_tokens','MAX_TOKENS','model_context_window_exceeded'].includes(reason)) {
+    throw new Error('模型输出被截断，请调整输出长度或缩短上下文');
+  }
+  if (['content_filter','refusal','SAFETY','RECITATION','BLOCKLIST','PROHIBITED_CONTENT','SPII'].includes(reason)
+      || choice?.message?.refusal || reply.promptFeedback?.blockReason) {
+    throw new Error('模型未能完成回复，请检查输入内容');
+  }
+  if (['incomplete','failed','cancelled'].includes(reply.response?.status || reply.status)
+      || ['error','MALFORMED_FUNCTION_CALL','insufficient_system_resource'].includes(reason)) {
+    throw new Error('模型未完成本次生成');
+  }
+}
+
+async function requestGeneration(url, options, signal, fetcher) {
+  const reply = await request(url, options, signal, fetcher, STREAM_LIMIT);
+  checkGeneration(reply);
+  return reply;
+}
+
+const visibleParts = (parts, joiner = '\n') => parts?.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join(joiner);
+
+function generationText(protocol, data) {
+  if (protocol === 'openai-responses') return extractResponsesText(data);
+  const content = data.choices?.[0]?.message?.content;
+  const text = protocol === 'anthropic' ? visibleParts(data.content?.filter(p => p.type === 'text'))
+    : protocol === 'gemini' ? visibleParts(data.candidates?.[0]?.content?.parts)
+    : Array.isArray(content) ? visibleParts(content.filter(p => p.type === 'text')) : content;
+  if (typeof text !== 'string' || !text.trim()) throw new Error('模型未返回有效文本，请检查模型配置');
+  return text;
+}
+
 export async function generateText(config, messages, options = {}, signal, fetcher = fetch) {
   if (config.protocol === 'mcp') {
     if ((config.mcpMode || 'bridge') !== 'remote') {
@@ -394,35 +557,30 @@ export async function generateText(config, messages, options = {}, signal, fetch
   if (!config.model?.trim()) throw new Error('请在连接设置中填写语言模型名称');
   const root = base(config), model = config.model.trim();
   const temperature = Math.min(2, Math.max(0, Number(options.temperature) || 0));
-  const maxTokens = Math.min(8192, Math.max(256, Number(options.maxTokens) || 1800));
+  const maxTokens = outputLimit(options, config);
   const { system, conversation } = splitSystemContext(messages);
   const sampling = dialogueSampling(options, config, temperature);
   let response;
   if (config.protocol === 'anthropic') {
-    response = await request(`${root}/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': config.apiKey || '', 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model, system, messages: userOrAssistant(conversation), ...sampling, max_tokens: maxTokens }) }, signal, fetcher);
-    const text = response.content?.filter(p => p.type === 'text').map(p => p.text).join('\n');
-    if (!text) throw new Error('Claude 未返回文本'); return text;
+    response = await requestGeneration(`${root}/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': config.apiKey || '', 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model, system, messages: userOrAssistant(conversation), ...sampling, max_tokens: maxTokens }) }, signal, fetcher);
+    return generationText(config.protocol, response);
   }
   if (config.protocol === 'gemini') {
-    response = await request(`${root}/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.apiKey || '' }, body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: userOrAssistant(conversation).map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })), generationConfig: { ...sampling, maxOutputTokens: maxTokens } }) }, signal, fetcher);
-    const text = response.candidates?.[0]?.content?.parts?.filter(p => p.text).map(p => p.text).join('\n');
-    if (!text) throw new Error('Gemini 未返回文本，请检查安全过滤或模型配置'); return text;
+    response = await requestGeneration(`${root}/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.apiKey || '' }, body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: userOrAssistant(conversation).map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })), generationConfig: { ...sampling, maxOutputTokens: maxTokens } }) }, signal, fetcher);
+    return generationText(config.protocol, response);
   }
   if (config.protocol === 'openai-responses') {
     const input = buildResponsesInput(conversation, system);
-    response = await request(`${root}/responses`, {
+    response = await requestGeneration(`${root}/responses`, {
       method: 'POST',
       headers: headers(config),
       body: JSON.stringify({ model, ...(system ? { instructions: system } : {}), input, ...sampling, max_output_tokens: maxTokens, stream: false })
     }, signal, fetcher);
-    return extractResponsesText(response);
+    return generationText(config.protocol, response);
   }
   if (config.protocol !== 'openai') throw new Error('不支持的语言模型协议');
-  response = await request(`${root}/chat/completions`, { method: 'POST', headers: headers(config), body: JSON.stringify({ model, messages, ...sampling, max_tokens: maxTokens, stream: false }) }, signal, fetcher);
-  const content = response.choices?.[0]?.message?.content;
-  const text = Array.isArray(content) ? content.filter(p => p.type === 'text').map(p => p.text).join('\n') : content;
-  if (typeof text !== 'string' || !text.trim()) throw new Error('模型未返回文本，请检查模型是否支持 Chat Completions');
-  return text;
+  response = await requestGeneration(`${root}/chat/completions`, { method: 'POST', headers: headers(config), body: JSON.stringify({ model, messages, ...sampling, max_tokens: maxTokens, stream: false }) }, signal, fetcher);
+  return generationText(config.protocol, response);
 }
 export async function streamText(config, messages, options = {}, signal, onDelta = () => {}, fetcher = fetch) {
   if (config.protocol === 'mcp') {
@@ -436,7 +594,7 @@ export async function streamText(config, messages, options = {}, signal, onDelta
   if (!config.model?.trim()) throw new Error('请在连接设置中填写语言模型名称');
   const root = base(config), model = config.model.trim();
   const temperature = Math.min(2, Math.max(0, Number(options.temperature) || 0));
-  const maxTokens = Math.min(8192, Math.max(256, Number(options.maxTokens) || 1800));
+  const maxTokens = outputLimit(options, config);
   const { system, conversation } = splitSystemContext(messages);
   const sampling = dialogueSampling(options, config, temperature);
 
@@ -474,75 +632,63 @@ export async function streamText(config, messages, options = {}, signal, onDelta
     throw new Error('不支持的语言模型协议');
   }
 
-  const response = await fetcher(url, { ...reqOpts, signal: signal ?? AbortSignal.timeout(180000), redirect: 'error' });
+  const response = await fetchWithRetry(url, { ...reqOpts, signal: signalWithTimeout(signal, 180000), redirect: 'error' }, fetcher);
   if (!response.ok) {
     const bytes = await readLimited(response);
     let message; try { const data = JSON.parse(decodeUtf8(bytes)); message = data.error?.message || data.detail || data.message; } catch {}
     throw new Error(`上游服务 HTTP ${response.status}${typeof message === 'string' ? `：${message.slice(0, 400)}` : '，请检查协议、地址、模型和密钥'}`);
   }
 
-  const ct = response.headers.get('content-type') || '';
+  const ct = response.headers.get('content-type')?.toLowerCase() || '';
   // Graceful fallback when an upstream proxy ignores stream:true and replies with JSON
-  if (ct.includes('application/json') && !ct.includes('event-stream')) {
-    const data = JSON.parse(decodeUtf8(await readLimited(response)));
-    const text = config.protocol === 'anthropic'
-      ? data.content?.filter(p => p.type === 'text').map(p => p.text).join('\n')
-      : config.protocol === 'gemini'
-        ? data.candidates?.[0]?.content?.parts?.filter(p => p.text).map(p => p.text).join('\n')
-        : config.protocol === 'openai-responses'
-          ? extractResponsesText(data)
-          : (Array.isArray(data.choices?.[0]?.message?.content)
-              ? data.choices[0].message.content.filter(p => p.type === 'text').map(p => p.text).join('\n')
-              : data.choices?.[0]?.message?.content);
-    if (typeof text !== 'string' || !text.trim()) throw new Error('模型未返回有效文本');
+  if (ct.includes('json') && !ct.includes('event-stream')) {
+    const data = JSON.parse(decodeUtf8(await readLimited(response, STREAM_LIMIT)));
+    checkGeneration(data);
+    const text = generationText(config.protocol, data);
     onDelta(text);
     return text;
   }
 
-  const reader = response.body.getReader();
-  const dec = new TextDecoder('utf-8');
-  let buf = '';
   let fullText = '';
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const lines = buf.split(/\r?\n/);
-      buf = lines.pop() ?? '';
-      for (const line of lines) {
-        if (!line.startsWith('data:')) continue;
-        const raw = line.slice(5).trim();
-        if (!raw || raw === '[DONE]') continue;
-        let parsed;
-        try { parsed = JSON.parse(raw); } catch { continue; }
-        let piece = '';
-        if (config.protocol === 'openai') {
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (typeof delta === 'string') piece = delta;
-          else if (Array.isArray(delta)) piece = delta.filter(p => p.type === 'text').map(p => p.text).join('');
-        } else if (config.protocol === 'openai-responses') {
-          if (parsed.type === 'response.output_text.delta' && typeof parsed.delta === 'string') piece = parsed.delta;
-          else if (!fullText && parsed.type === 'response.output_text.done' && typeof parsed.text === 'string') piece = parsed.text;
-          else if (!fullText && parsed.type === 'response.completed' && parsed.response) {
-            try { piece = extractResponsesText(parsed.response); } catch {}
-          }
-        } else if (config.protocol === 'anthropic') {
-          if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'text_delta') piece = parsed.delta.text || '';
-        } else if (config.protocol === 'gemini') {
-          piece = parsed.candidates?.[0]?.content?.parts?.filter(p => p.text).map(p => p.text).join('') || '';
-        }
-        if (piece) {
-          fullText += piece;
-          onDelta(piece);
-        }
-      }
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  for await (const parsed of readJsonEvents(response)) {
+    checkGeneration(parsed);
+    let piece = '';
+    if (config.protocol === 'openai') {
+      const delta = parsed.choices?.[0]?.delta?.content;
+      if (typeof delta === 'string') piece = delta;
+      else if (Array.isArray(delta)) piece = delta.filter(p => p.type === 'text').map(p => p.text).join('');
+    } else if (config.protocol === 'openai-responses') {
+      if (parsed.type === 'response.output_text.delta' && typeof parsed.delta === 'string') piece = parsed.delta;
+      else if (!fullText && parsed.type === 'response.output_text.done' && typeof parsed.text === 'string') piece = parsed.text;
+      else if (!fullText && parsed.type === 'response.completed' && parsed.response) piece = extractResponsesText(parsed.response);
+    } else if (config.protocol === 'anthropic') {
+      if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'text_delta') piece = parsed.delta.text || '';
+    } else if (config.protocol === 'gemini') {
+      piece = visibleParts(parsed.candidates?.[0]?.content?.parts, '') || '';
     }
-  } finally {
-    await reader.cancel().catch(() => {});
+    if (piece) {
+      bytes += encoder.encode(piece).byteLength;
+      checkStreamSize(bytes);
+      fullText += piece;
+      onDelta(piece);
+    }
+    if (parsed.type === 'response.completed' || parsed.type === 'message_stop') break;
   }
   if (!fullText.trim()) throw new Error('流式响应未返回文本内容，请检查模型配置');
   return fullText;
+}
+
+export function reserveToolName(name, used) {
+  const baseName = String(name || 'tool').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
+  let safeName = baseName;
+  for (let suffix = 2; used.has(safeName); suffix++) {
+    const tag = '_' + suffix;
+    safeName = baseName.slice(0, 60 - tag.length) + tag;
+  }
+  used.add(safeName);
+  return safeName;
 }
 
 function normalizeToolSpecs(externalTools = []) {
@@ -550,9 +696,7 @@ function normalizeToolSpecs(externalTools = []) {
   const specs = [];
   for (const item of externalTools) {
     if (!item || !item.toolName || (!item.serverConfig?.baseUrl && typeof item.invoke !== 'function')) continue;
-    let safeName = String(item.safeName || item.toolName || 'tool').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60) || 'mcp_tool';
-    while (used.has(safeName)) safeName = `${safeName.slice(0, 56)}_${used.size}`;
-    used.add(safeName);
+    const safeName = reserveToolName(item.safeName || item.toolName, used);
     const params = item.parameters && typeof item.parameters === 'object'
       ? item.parameters
       : { type: 'object', properties: {} };
@@ -569,17 +713,18 @@ function normalizeToolSpecs(externalTools = []) {
 }
 
 async function execToolSpec(entry, rawArgs, signal, fetcher) {
-  let args = {};
-  if (typeof rawArgs === 'string' && rawArgs.trim()) {
-    try { args = JSON.parse(rawArgs); } catch {}
-  } else if (rawArgs && typeof rawArgs === 'object') {
-    args = rawArgs;
+  signal?.throwIfAborted();
+  let args = rawArgs ?? {};
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args.trim() || '{}'); } catch { return '工具参数不是有效 JSON，未执行'; }
   }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return '工具参数必须是对象，未执行';
   try {
     return entry.invoke
       ? await entry.invoke(args, signal)
       : await callMcpTool(entry.serverConfig, entry.toolName, args, signal, fetcher);
   } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
     return `工具执行失败：${err?.message || '未知错误'}`;
   }
 }
@@ -595,7 +740,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
   const root = base(config);
   const model = config.model.trim();
   const temperature = Math.min(2, Math.max(0, Number(options.temperature) || 0));
-  const maxTokens = Math.min(8192, Math.max(256, Number(options.maxTokens) || 1800));
+  const maxTokens = outputLimit(options, config);
   const { system, conversation } = splitSystemContext(messages);
   const sampling = dialogueSampling(options, config, temperature);
   const bySafeName = new Map(specs.map(s => [s.safeName, s]));
@@ -611,7 +756,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
       const tools = specs.map(s => ({ type: 'function', function: { name: s.safeName, description: s.description, parameters: s.parameters } }));
       for (let round = 0; round < 3; round++) {
         currentRound = round;
-        const res = await request(`${root}/chat/completions`, {
+        const res = await requestGeneration(`${root}/chat/completions`, {
           method: 'POST',
           headers: headers(config),
           body: JSON.stringify({ model, messages: conv, tools, ...sampling, max_tokens: maxTokens, stream: false })
@@ -627,10 +772,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
           }
           continue;
         }
-        const content = msg?.content;
-        const text = Array.isArray(content) ? content.filter(p => p.type === 'text').map(p => p.text).join('\n') : content;
-        if (typeof text !== 'string' || !text.trim()) throw new Error('模型未返回文本，请检查模型是否支持 Chat Completions');
-        return finish(text);
+        return finish(generationText(config.protocol, res));
       }
     }
 
@@ -639,7 +781,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
       const tools = specs.map(s => ({ type: 'function', name: s.safeName, description: s.description, parameters: s.parameters }));
       for (let round = 0; round < 3; round++) {
         currentRound = round;
-        const res = await request(`${root}/responses`, {
+        const res = await requestGeneration(`${root}/responses`, {
           method: 'POST',
           headers: headers(config),
           body: JSON.stringify({ model, ...(system ? { instructions: system } : {}), input, tools, ...sampling, max_output_tokens: maxTokens, stream: false })
@@ -655,7 +797,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
           }
           continue;
         }
-        return finish(extractResponsesText(res));
+        return finish(generationText(config.protocol, res));
       }
     }
 
@@ -664,7 +806,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
       const tools = specs.map(s => ({ name: s.safeName, description: s.description, input_schema: s.parameters }));
       for (let round = 0; round < 3; round++) {
         currentRound = round;
-        const res = await request(`${root}/messages`, {
+        const res = await requestGeneration(`${root}/messages`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-api-key': config.apiKey || '', 'anthropic-version': '2023-06-01' },
           body: JSON.stringify({ model, system, messages: conv, tools, ...sampling, max_tokens: maxTokens })
@@ -682,9 +824,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
           conv.push({ role: 'user', content: results });
           continue;
         }
-        const text = blocks.filter(p => p.type === 'text').map(p => p.text).join('\n');
-        if (!text) throw new Error('Claude 未返回文本');
-        return finish(text);
+        return finish(generationText(config.protocol, res));
       }
     }
 
@@ -696,7 +836,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
       const tools = [{ functionDeclarations: specs.map(s => ({ name: s.safeName, description: s.description, parameters: s.parameters })) }];
       for (let round = 0; round < 3; round++) {
         currentRound = round;
-        const res = await request(`${root}/models/${encodeURIComponent(model)}:generateContent`, {
+        const res = await requestGeneration(`${root}/models/${encodeURIComponent(model)}:generateContent`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.apiKey || '' },
           body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools, generationConfig: { ...sampling, maxOutputTokens: maxTokens } })
@@ -714,9 +854,7 @@ export async function generateTextWithMcpTools(config, messages, options = {}, e
           contents.push({ role: 'user', parts: responses });
           continue;
         }
-        const text = parts.filter(p => p.text).map(p => p.text).join('\n');
-        if (!text) throw new Error('Gemini 未返回文本，请检查安全过滤或模型配置');
-        return finish(text);
+        return finish(generationText(config.protocol, res));
       }
     }
   } catch (err) {
@@ -1151,6 +1289,7 @@ export async function generateImages(config, prompt, references = [], signal, fe
       customHeaders['Content-Type'] = 'application/json';
     }
     const gateway = detectCustomImageGateway(endpoint, config);
+    const tokenPlan = method === 'POST' && isTokenPlanEndpoint(endpoint, '/api/v1/services/aigc/multimodal-generation/generation');
 
     if (gateway === 'comfyui' && !String(config.bodyTemplate || '').trim()) {
       return executeComfyOrExternalImageWorkflow(endpoint, config, prompt, refs, count, customHeaders, signal, fetcher);
@@ -1187,6 +1326,15 @@ export async function generateImages(config, prompt, references = [], signal, fe
         const rendered = renderCustomJsonTemplate(config.bodyTemplate, vars);
         try { JSON.parse(rendered); } catch { throw new Error('自定义请求体 JSON 模板渲染后不是有效 JSON'); }
         bodyObj = rendered;
+      } else if (tokenPlan) {
+        bodyObj = JSON.stringify({
+          model: config.model || 'wan2.7-image',
+          input: { messages: [{ role: 'user', content: [
+            ...refs.map(ref => ({ image: `data:${ref.mime};base64,${ref.data}` })),
+            { text: enrichedPrompt }
+          ] }] },
+          parameters: { size: `${width}*${height}`, n: count, ...(config.negative && { negative_prompt: config.negative }) }
+        });
       } else if (gateway === 'siliconflow') {
         bodyObj = JSON.stringify({
           model: config.model || undefined,
@@ -1223,7 +1371,9 @@ export async function generateImages(config, prompt, references = [], signal, fe
       if (!response.mime?.startsWith('image/')) throw new Error('自定义图像接口未返回 JSON 或图片数据');
       return [`data:${response.mime.split(';')[0]};base64,${toBase64(response.bytes)}`];
     }
-    const extracted = extractImagesFromJson(response, config.responsePath).slice(0, count);
+    const extracted = (tokenPlan && !config.responsePath
+      ? (response.output?.choices ?? []).flatMap(choice => (choice.message?.content ?? []).map(item => item.image).filter(Boolean))
+      : extractImagesFromJson(response, config.responsePath)).slice(0, count);
     if (!extracted.length) throw new Error('自定义图像接口响应中未找到图片字段，请检查接口或开启 AI 自动适配');
     return Promise.all(extracted.map(item => normalizeReturnedImage(item, signal, fetcher, { allowLocalHttp: true })));
   }
@@ -1427,6 +1577,32 @@ export function detectCustomTtsGateway(endpoint, config = {}) {
   return 'generic';
 }
 
+function isTokenPlanEndpoint(endpoint, pathname) {
+  const url = new URL(endpoint);
+  return (url.origin === 'https://token-plan.cn-beijing.maas.aliyuncs.com' ||
+    (url.origin === 'https://dashscope.aliyuncs.com' && pathname.endsWith('/SpeechSynthesizer'))) && url.pathname === pathname;
+}
+
+export async function enrollVoice({ apiKey, audio, model, plan }, signal, fetcher = fetch) {
+  if (typeof apiKey !== 'string' || !apiKey.trim() || typeof model !== 'string' || !/^[a-z0-9.-]{1,80}$/i.test(model)) throw new Error('请填写独立密钥及合成模型');
+  if (typeof audio !== 'string' || audio.length > 14 * 1024 * 1024 ||
+      !/^data:audio\/(?:wav|x-wav|mpeg|mp3|flac);base64,[A-Za-z0-9+/]+=*$/.test(audio)) throw new Error('请上传不超过 10 MB 的 WAV、MP3 或 FLAC 录音');
+  const origin = plan ? 'https://token-plan.cn-beijing.maas.aliyuncs.com' : 'https://dashscope.aliyuncs.com';
+  const body = JSON.stringify({ model: 'voice-enrollment', input: {
+    action: 'create_voice', target_model: model, prefix: 'galgame', audio
+  } });
+  try {
+    const data = await request(origin + '/api/v1/services/audio/tts/customization',
+      { method: 'POST', headers: headers({ apiKey }), body }, signal, fetcher);
+    const voice = data.output?.voice_id;
+    if (typeof voice !== 'string' || !voice.trim()) throw new Error('服务未返回音色 ID');
+    return { voice };
+  } catch (error) {
+    if (/HTTP 404/.test(error.message)) throw new Error('此接口未提供复刻模型。请检查服务权限和目标模型，或保留原音色。');
+    throw error;
+  }
+}
+
 export async function generateSpeech(config, text, signal, fetcher = fetch) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('朗读文本不能为空');
   if (config.protocol === 'custom-http') {
@@ -1439,6 +1615,7 @@ export async function generateSpeech(config, text, signal, fetcher = fetch) {
       customHeaders['Content-Type'] = 'application/json';
     }
     const gateway = detectCustomTtsGateway(endpoint, config);
+    const tokenPlan = method === 'POST' && isTokenPlanEndpoint(endpoint, '/api/v1/services/audio/tts/SpeechSynthesizer');
     const vars = {
       text,
       voice: config.voice || 'alloy',
@@ -1455,6 +1632,11 @@ export async function generateSpeech(config, text, signal, fetcher = fetch) {
       if (String(config.bodyTemplate || '').trim()) {
         bodyText = renderCustomJsonTemplate(config.bodyTemplate, vars);
         try { JSON.parse(bodyText); } catch { throw new Error('自定义语音请求体 JSON 模板渲染后不是有效 JSON'); }
+      } else if (tokenPlan) {
+        bodyText = JSON.stringify({
+          model: vars.model === 'tts-1' ? 'qwen-audio-3.0-tts-plus' : vars.model,
+          input: { text, voice: vars.voice === 'alloy' ? 'longanhuan_v3.6' : vars.voice, format: 'wav' }
+        });
       } else if (gateway === 'external-workflow') {
         bodyText = JSON.stringify({
           text,
@@ -1535,8 +1717,11 @@ export async function generateSpeech(config, text, signal, fetcher = fetch) {
         response
       );
     }
-    const extracted = extractAudioFromJson(response, config.responsePath);
+    let extracted = extractAudioFromJson(response, config.responsePath || (tokenPlan ? 'output.audio.url' : ''));
     if (!extracted) throw new Error('自定义语音接口响应中未找到音频字段，请检查接口或开启 AI 自动适配');
+    if (tokenPlan && /^http:\/\/[a-z0-9-]+\.oss[-a-z0-9]*\.aliyuncs\.com(?=\/)/i.test(extracted)) {
+      extracted = extracted.replace(/^http:/i, 'https:');
+    }
     return normalizeReturnedAudio(extracted, fallbackMime, signal, fetcher, { allowLocalHttp: true });
   }
 

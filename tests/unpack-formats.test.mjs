@@ -280,13 +280,7 @@ test('unpacks Artemis PFS (pf8 with SHA-1 index XOR) and BGI PackFile / BURIKO A
   scriptHdr.write('BurikoCompiledScriptVer1.00\0', 0, 'ascii');
   scriptHdr.writeUInt32LE(0x34, 0x1c);
   const strBase = 0x50;
-  const codeStart = strBase;
-  const insns = Buffer.alloc(12 * 8);
   // Push BGM001, _PlayBGM, Push speaker 千絵莉, Push text, op 0x140
-  const offBgm = strBase;
-  const offPlay = offBgm + Buffer.from('BGM001\0').length;
-  const offSpk = offPlay + Buffer.from('_PlayBGM\0').length;
-  const offTxt = offSpk + Buffer.from('千絵莉\0').length;
   const codeBytes = Buffer.alloc(9 * 4);
   const absStrStart = scriptHdr.length + codeBytes.length;
   const writeOp = (idx, val) => codeBytes.writeUInt32LE(val >>> 0, idx * 4);
@@ -363,7 +357,6 @@ test('BGI scripts suppress sprites on Event CG, clear one-shot voice cues across
   const hdr = Buffer.alloc(hdrSize);
   hdr.write('BurikoCompiledScriptVer1.00\0', 0, 'ascii');
   hdr.writeUInt32LE(hdrSize - 0x1c, 0x1c);
-  const codeParts = [];
   const strParts = [];
   let strOff = 0;
   const pushStr = s => {
@@ -374,7 +367,6 @@ test('BGI scripts suppress sprites on Event CG, clear one-shot voice cues across
     return off;
   };
   const strOffsets = strs.map(pushStr);
-  const totalCodeLen = 10 * 4 * 2 + 2 * 4;
   // Wait: compute exact code length (8 string pushes x8 bytes + 2 text ops x4 bytes = 72 bytes)
   const codeBuf = Buffer.alloc(72);
   let p = 0;

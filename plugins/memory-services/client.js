@@ -1,6 +1,6 @@
 import { mountMemoryWorkflowStudio } from './studio.js';
 import {
-  DECISION_PATH, EMBEDDINGS_PATH, MEMORY_WORKFLOW_TITLES, createVectorRecall, memoryServiceSettings,
+  DECISION_PATH, embedTexts, MEMORY_WORKFLOW_TITLES, createVectorRecall, memoryServiceSettings,
   runMemoryWorkflow, validateMemoryConnection
 } from './workflow.js';
 
@@ -8,10 +8,9 @@ export { createVectorRecall } from './workflow.js';
 
 export function createPluginRuntime(host) {
   const { getState, openMemoryWorkflow, save, api } = host;
-  const keys = { vector: '', decision: '' };
   const vector = createVectorRecall(api);
   const read = () => memoryServiceSettings(getState().settings);
-  const draftConnection = (service, prefs = read()) => ({ ...prefs[service], apiKey: keys[service] });
+  const draftConnection = (service, prefs = read()) => ({ ...prefs[service], apiKey: prefs[service].apiKey || '' });
   let queue = Promise.resolve();
 
   function update(change, credentials) {
@@ -20,15 +19,15 @@ export function createPluginRuntime(host) {
       const previous = settings.memoryServices;
       const next = structuredClone(read());
       if (change(next) === false) return false;
-      delete next.vector.apiKey;
-      delete next.decision.apiKey;
+      for (const name of ['vector','decision']) {
+        next[name].apiKey = credentials?.service === name ? credentials.key : previous?.[name]?.apiKey || '';
+      }
       settings.memoryServices = next;
       if (!await save()) {
         if (settings.memoryServices === next) settings.memoryServices = previous;
         return false;
       }
       if (credentials) {
-        keys[credentials.service] = credentials.key;
         if (credentials.service === 'vector') vector.clear();
       }
       return true;
@@ -40,8 +39,8 @@ export function createPluginRuntime(host) {
   async function testConnection(service, config, signal) {
     validateMemoryConnection(config);
     if (service === 'vector') {
-      const result = await api(EMBEDDINGS_PATH, { config, input: ['向量连接测试。'] }, signal);
-      return `连接成功 · ${result.vectors[0].length} 维`;
+      const result = await embedTexts(api, config, ['向量连接测试。'], signal);
+      return config.localLexical ? "本地检索可用" : `连接成功 · ${result.vectors[0].length} 维`;
     }
     await api(DECISION_PATH, {
       config, state: '明天下午去图书馆。', questions: { check: { type: 'noul', instructions: '是否提到图书馆？' } }

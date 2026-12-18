@@ -64,18 +64,30 @@ export function saveKind(save) {
 }
 
 export const isAutomaticSave = save => ['auto', 'switch'].includes(saveKind(save));
-const keyForStory = story => JSON.stringify([story.gameId || '', story.timelineId || story.id || '']);
+// Quota is per work, while replacement is scoped to a particular route.
+function workKey(story = {}) {
+  if (story.gameId) return 'game:' + story.gameId;
+  if (story.storyProjectId) return 'project:' + story.storyProjectId;
+  return 'story:' + (story.id || story.timelineId || '');
+}
+const routeKey = story => story?.timelineId || story?.timelineWorkflowId || story?.id || '';
+
+/** Automatic saves kept per story (previously a single global budget across all stories). */
+export const AUTO_SAVE_LIMIT = 30;
 
 export function addSave(records, snapshot) {
-  let automatic = 0;
-  const snapTurningKey = typeof snapshot?.turningKey === 'string' ? snapshot.turningKey : '';
+  if (!isAutomaticSave(snapshot)) return [snapshot, ...records];
+  const work = workKey(snapshot.story);
+  const route = routeKey(snapshot.story);
+  const turningKey = typeof snapshot.turningKey === 'string' ? snapshot.turningKey : '';
+  const replace = saveKind(snapshot) === 'auto';
+  let used = 1;
   return [snapshot, ...records.filter(save => {
-    if (saveKind(snapshot) !== 'auto' || saveKind(save) !== 'auto') return true;
-    if (keyForStory(save.story) !== keyForStory(snapshot.story)) return true;
-    const existingTurningKey = typeof save?.turningKey === 'string' ? save.turningKey : '';
-    if (snapTurningKey && existingTurningKey && snapTurningKey !== existingTurningKey) return true;
-    return false;
-  })].filter(save => !isAutomaticSave(save) || ++automatic <= 30);
+    if (!isAutomaticSave(save) || workKey(save.story) !== work) return true;
+    if (replace && saveKind(save) === 'auto' && routeKey(save.story) === route &&
+        (typeof save.turningKey === 'string' ? save.turningKey : '') === turningKey) return false;
+    return ++used <= AUTO_SAVE_LIMIT;
+  })];
 }
 
 /**

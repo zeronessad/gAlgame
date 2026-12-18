@@ -1,5 +1,5 @@
 import { icon, disconnectCross } from './icons.js';
-import { mountWorkflowTouch } from './workflow-touch.js';
+import { mountWorkflowTouch, observeTouchCanvas } from './workflow-touch.js';
 import {
   AUDIO_PROCESS_MODES,
   DEFAULT_TTS_WORKFLOW_ID,
@@ -20,7 +20,7 @@ import {
 } from './workflow-diagnostics.js';
 import {
   MIN_WORKFLOW_ZOOM, WORKFLOW_NODE_WIDTH, WORKFLOW_NODE_HEIGHT, fitWorkflowViewport, normalizeWorkflowEdgeLabel,
-  workflowConnectionSource, workflowConnectionTarget
+  workflowConnectionSource, workflowConnectionTarget, workflowDragEdges
 } from './workflow-layout.js';
 
 const TTS_BADGE_LABELS = {
@@ -100,6 +100,7 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
   const getWorkflows = () => hooks.getSettings?.()?.ttsWorkflows || [];
   const getPresets = () => hooks.getPresets?.() || hooks.getSettings?.()?.ttsWorkflowPresets || [];
 
+  const autoFit = observeTouchCanvas(() => getWf()?.viewport, () => fitView(null), () => dragState);
   function renderStudio() {
     const wf = getWf();
     if (!wf) return;
@@ -181,6 +182,7 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
       </div>
     `;
 
+    autoFit.watch(container.querySelector('.rf-canvas-shell'));
     syncViewportTransform();
     renderNodes();
     renderEdges();
@@ -366,7 +368,7 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
       <div class="rf-summary-box">${E(summarizeTtsWorkflow(wf))}</div>
       ${renderBadgeColorPickerHtml({ label: '默认标签颜色', value: wf.defaultBadgeColor || '', scope: 'workflow', resetText: '主题默认' })}
       <p class="muted" style="font-size:12px;line-height:1.6;margin:4px 0 12px">
-        点击任意节点可可视化配置参考音频、语音参数、API 协议及试听后保留/下载动作；API 密钥仅保存在当前标签页内存中。
+        点击任意节点可可视化配置参考音频、语音参数、API 协议及试听后保留/下载动作；API 密钥保存在本机。
       </p>
       <div class="rf-run-box">
         <label class="field">
@@ -543,6 +545,16 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
             ${TTS_PROTOCOLS.map(([val, label]) => `<option value="${E(val)}" ${p === val ? 'selected' : ''}>${E(label)}</option>`).join('')}
           </select>
         </label>
+        ${hooks.onEnrollVoice && p === 'custom-http' ? `<details class="field" data-enroll>
+          <summary>复刻音色</summary>
+          <small>仅上传有权使用的录音。创建可能产生费用，成功后将音色 ID 填入下方音色栏，合成时需使用同一服务和模型。</small>
+          <div class="field"><select aria-label="复刻服务" data-enroll-service><option value="standard">百炼北京 · 按量计费</option><option value="plan">Token Plan</option></select>
+          <input aria-label="复刻模型" data-enroll-model value="${E(d.model || 'qwen-audio-3.0-tts-plus')}" />
+          <input type="password" autocomplete="off" placeholder="复刻 API Key，仅本次请求" data-enroll-key />
+          <input type="file" accept=".wav,.mp3,.flac" data-enroll-file />
+          <button type="button" class="btn quiet compact" data-wf-action="enroll">上传录音并创建音色</button>
+          <output></output></div>
+        </details>` : ''}
         <div class="form-grid">
           <label class="field">
             <span>音色 / Voice</span>
@@ -570,13 +582,13 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
             <label class="field">
               <span>API Key（本地免密钥可留空）</span>
               <div class="password-wrap">
-                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="仅保存在本次会话内存中" />
+                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="保存在本机，清空后保存即可删除" />
                 <button type="button" class="password-toggle" data-wf-action="toggle-pass" aria-label="显示密钥">👁</button>
               </div>
             </label>
             <label class="field">
               <span>模型 / 声线 ID（可选）</span>
-              <input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="如 tts-1 / cosyvoice-300m" />
+              <model-picker data-kind="tts"><input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="如 tts-1 / cosyvoice-300m" /></model-picker>
             </label>
           </div>
           ${execMode === 'external-workflow' ? `
@@ -629,13 +641,13 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
             <label class="field">
               <span>API Key</span>
               <div class="password-wrap">
-                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="密钥仅在本次会话内使用" />
+                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="密钥保存在本机，清空后保存即可删除" />
                 <button type="button" class="password-toggle" data-wf-action="toggle-pass" aria-label="显示密钥">👁</button>
               </div>
             </label>
             <label class="field">
               <span>模型名称</span>
-              <input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="${p === 'elevenlabs' ? 'eleven_multilingual_v2' : 'tts-1'}" />
+              <model-picker data-kind="tts"><input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="${p === 'elevenlabs' ? 'eleven_multilingual_v2' : 'tts-1'}" /></model-picker>
             </label>
           </div>
           ${p === 'openai' ? `
@@ -688,7 +700,7 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
             </div>
           </label>
           <div class="form-grid">
-            <label class="field"><span>后处理模型 / 音色（可选）</span><input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="如 rvc-v2" /></label>
+            <label class="field"><span>后处理模型 / 音色（可选）</span><model-picker data-kind="tts"><input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="如 rvc-v2" /></model-picker></label>
             <label class="field"><span>处理强度 (0–1)</span><input type="number" min="0" max="1" step="0.05" data-node-prop="strength" value="${E(d.strength ?? 0.75)}" /></label>
           </div>
         ` : ''}
@@ -835,7 +847,7 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
     const rect = shell.getBoundingClientRect();
     wf.viewport = fitWorkflowViewport(wf.nodes, rect.width || 680, rect.height || 480);
     syncViewportTransform();
-    mutate(reason);
+    if (reason) mutate(reason);
   }
 
   async function runWorkflowNow() {
@@ -933,6 +945,34 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
     }
     const action = actionEl.dataset.wfAction;
 
+    if (action === 'enroll') {
+      const panel = actionEl.closest('[data-enroll]');
+      const status = panel.querySelector('output');
+      const file = panel.querySelector('[data-enroll-file]').files[0];
+      const key = panel.querySelector('[data-enroll-key]');
+      const model = panel.querySelector('[data-enroll-model]').value.trim();
+      const plan = panel.querySelector('[data-enroll-service]').value === 'plan';
+      if (!file || file.size > 10 * 1024 * 1024 || !key.value.trim() || !model) {
+        status.textContent = '请选择 10 MB 以内的录音，并填写模型和密钥。';
+        return;
+      }
+      if (!confirm('确认将录音发送到' + (plan ? ' Token Plan' : '百炼北京按量计费接口') + '创建音色？')) return;
+      actionEl.disabled = true;
+      status.textContent = '正在创建音色…';
+      const apiKey = key.value.trim();
+      key.value = '';
+      try {
+        const { voice } = await hooks.onEnrollVoice({ apiKey, model, plan, audio: await fileToDataUrl(file) });
+        if (!panel.isConnected) { window.prompt('请复制音色 ID', voice); return; }
+        const input = container.querySelector('[data-node-prop="voice"]');
+        input.value = voice;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        status.textContent = '音色 ID 已填入：' + voice;
+      } catch (error) { status.textContent = error.message; }
+      finally { actionEl.disabled = false; }
+      return;
+    }
     if (action.startsWith('voice-')) return editPlaybackAction(action, actionEl);
     if (action === 'return-back') return hooks.onReturnBack?.();
     if (action === 'new-workflow') {
@@ -1314,6 +1354,9 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
       dragState = {
         kind: 'node',
         nodeId,
+        node,
+        nodeEl,
+        edges: workflowDragEdges(wf, shell, nodeId),
         startClientX: event.clientX,
         startClientY: event.clientY,
         origX: node.x,
@@ -1335,31 +1378,32 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
 
   const applyPointerMove = event => {
     if (dragState?.pointerId !== event.pointerId) return;
-    const wf = getWf();
-    const shell = container.querySelector('.rf-canvas-shell');
-    if (!wf || !shell) return;
-    const vp = wf.viewport || { x: 0, y: 0, zoom: 1 };
-
     if (dragState.kind === 'node') {
+      const wf = getWf();
+      if (!wf) return;
+      const vp = wf.viewport;
       const dx = (event.clientX - dragState.startClientX) / vp.zoom;
       const dy = (event.clientY - dragState.startClientY) / vp.zoom;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragState.moved = true;
-      const node = wf.nodes.find(n => n.id === dragState.nodeId);
-      const nodeEl = container.querySelector(`.rf-node[data-node-id="${CSS.escape(dragState.nodeId)}"]`);
-      if (node && nodeEl) {
-        node.x = Math.round(dragState.origX + dx);
-        node.y = Math.round(dragState.origY + dy);
-        nodeEl.style.transform = `translate(${node.x}px, ${node.y}px)`;
-        for (const edge of wf.edges) {
-          if (edge.source !== node.id && edge.target !== node.id) continue;
-          const group = shell.querySelector(`.rf-edge-group[data-edge-id="${CSS.escape(edge.id)}"]`);
-          const source = getHandleLocalPos(edge.source, 'source');
-          const target = getHandleLocalPos(edge.target, 'target');
-          moveWorkflowEdge(group, bezierPath(source.x, source.y, target.x, target.y));
-        }
+      const { node, nodeEl, edges } = dragState;
+      if (!nodeEl.isConnected) return;
+      const x = Math.round(dragState.origX + dx);
+      const y = Math.round(dragState.origY + dy);
+      if (x === node.x && y === node.y) return;
+      node.x = x;
+      node.y = y;
+      nodeEl.style.transform = `translate(${x}px, ${y}px)`;
+      for (const { source, target, group } of edges) {
+        moveWorkflowEdge(group, bezierPath(source.x + WORKFLOW_NODE_WIDTH, source.y + WORKFLOW_NODE_HEIGHT / 2,
+          target.x, target.y + WORKFLOW_NODE_HEIGHT / 2));
       }
       return;
     }
+
+    const wf = getWf();
+    const shell = container.querySelector('.rf-canvas-shell');
+    if (!wf || !shell) return;
+    const vp = wf.viewport;
 
     if (dragState.kind === 'pan') {
       const dx = event.clientX - dragState.startClientX;
@@ -1541,6 +1585,7 @@ export function mountTtsWorkflowStudio(container, hooks = {}) {
     },
     destroy() {
       stopTouch();
+      autoFit.disconnect();
       revokeTestAudioUrl();
       container.removeEventListener('click', onClick);
       container.removeEventListener('submit', onSubmit);

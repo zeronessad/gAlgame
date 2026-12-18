@@ -13,7 +13,6 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
-import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
@@ -26,9 +25,7 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -55,11 +52,12 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         rootLayout = new FrameLayout(this);
-        rootLayout.setBackgroundColor(Color.parseColor("#F8F9FB"));
+        // The launch theme already covers the window until the opaque WebView draws.
         rootLayout.setFitsSystemWindows(true);
         setContentView(rootLayout);
 
-        bridgeServer = new LocalBridgeServer(getAssets());
+        androidBridge = new AndroidBridge(this);
+        bridgeServer = new LocalBridgeServer(getAssets(), androidBridge::receiveDownload, getPackageResourcePath());
         int port;
         try {
             port = bridgeServer.start();
@@ -94,7 +92,6 @@ public final class MainActivity extends Activity {
         settings.setTextZoom(100);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
 
-        androidBridge = new AndroidBridge(this);
         webView.addJavascriptInterface(androidBridge, "AndroidBridge");
 
         final String localOrigin = "http://127.0.0.1:" + port;
@@ -115,13 +112,22 @@ public final class MainActivity extends Activity {
         }
 
         @Override
+        public void onPageCommitVisible(WebView view, String url) {
+            // Once the opaque first frame is ready the splash drawable would
+            // only add a redundant full-resolution fill on every frame.
+            if (url.startsWith(localOrigin + "/")) activity.getWindow().setBackgroundDrawable(null);
+        }
+
+        @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             if (uri == null) return false;
             String url = uri.toString();
-            if (url.startsWith(localOrigin) || url.startsWith("about:") || url.startsWith("blob:") || url.startsWith("data:")) {
+            if (url.equals(localOrigin) || url.startsWith(localOrigin + "/") || "about:blank".equals(url)
+                    || url.startsWith("blob:" + localOrigin + "/")) {
                 return false;
             }
+            if (!request.isForMainFrame() || !("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))) return true;
             try {
                 activity.startActivity(new Intent(Intent.ACTION_VIEW, uri));
             } catch (Exception ignored) {}
@@ -352,8 +358,8 @@ public final class MainActivity extends Activity {
 
     static final class AndroidBridge {
         private final MainActivity activity;
-        private File pendingFile;
-        private String pendingToken;
+        private String pendingToken, pendingName, pendingMime;
+        private long pendingSize, pendingSince;
 
         AndroidBridge(MainActivity activity) {
             this.activity = activity;
@@ -385,7 +391,6 @@ public final class MainActivity extends Activity {
                     int color = Color.parseColor(hex);
                     activity.getWindow().setStatusBarColor(color);
                     activity.getWindow().setNavigationBarColor(color);
-                    activity.rootLayout.setBackgroundColor(color);
                     activity.webView.setBackgroundColor(color);
                     View decor = activity.getWindow().getDecorView();
                     int flags = decor.getSystemUiVisibility();
@@ -402,64 +407,46 @@ public final class MainActivity extends Activity {
             });
         }
 
+        // Only the application's WebView can issue this one-use capability.
+        // Send the Blob directly through loopback instead of copying it through
+        // the UI bridge in thousands of Base64 strings and a second temp file.
         @JavascriptInterface
-        public synchronized String beginFile() {
-            if (pendingFile != null) return "";
-            try {
-                pendingFile = File.createTempFile("galgame-download-", ".tmp", activity.getCacheDir());
-                pendingToken = UUID.randomUUID().toString();
-                return pendingToken;
-            } catch (Exception e) {
-                return "";
-            }
+        public synchronized String beginDownload(String filename, String mimeType, long size) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (pendingToken != null && now - pendingSince < 60000) return "";
+            if (size < 0 || size > 1056L * 1024 * 1024) return "";
+            pendingToken = UUID.randomUUID().toString();
+            pendingName = filename;
+            pendingMime = mimeType;
+            pendingSize = size;
+            pendingSince = now;
+            return pendingToken;
         }
 
         @JavascriptInterface
-        public synchronized boolean appendFile(String token, String base64) {
-            if (pendingToken == null || !pendingToken.equals(token) || base64 == null
-                    || base64.length() > 360000 || pendingFile.length() > 800L * 1024 * 1024) return false;
-            try (FileOutputStream output = new FileOutputStream(pendingFile, true)) {
-                output.write(Base64.decode(base64, Base64.DEFAULT));
-                return true;
-            } catch (Exception e) {
-                return false;
-            }
-        }
-
-        @JavascriptInterface
-        public synchronized boolean finishFile(String token, String filename, String mime) {
-            if (pendingToken == null || !pendingToken.equals(token)) return false;
-            try (InputStream source = new FileInputStream(pendingFile)) {
-                notice("已保存：" + saveDownload(filename, mime, source));
-                return true;
-            } catch (Exception e) {
-                return false;
-            } finally {
-                clearPendingFile();
-            }
-        }
-
-        @JavascriptInterface
-        public synchronized void cancelFile(String token) {
+        public synchronized void cancelDownload(String token) {
             if (pendingToken != null && pendingToken.equals(token)) clearPendingFile();
         }
 
         synchronized void clearPendingFile() {
-            if (pendingFile != null) pendingFile.delete();
-            pendingFile = null;
-            pendingToken = null;
+            pendingToken = pendingName = pendingMime = null;
+            pendingSize = pendingSince = 0;
         }
 
-        @JavascriptInterface
-        public void saveFile(String filename, String mimeType, String base64Data) {
-            try (InputStream source = new ByteArrayInputStream(Base64.decode(base64Data != null ? base64Data : "", Base64.DEFAULT))) {
-                notice("已保存：" + saveDownload(filename, mimeType, source));
-            } catch (Exception e) {
-                notice("保存失败：" + (e.getMessage() != null ? e.getMessage() : "未知错误"));
+        boolean receiveDownload(String token, long length, InputStream source) throws Exception {
+            String filename, mime;
+            synchronized (this) {
+                if (pendingToken == null || !pendingToken.equals(token) || length != pendingSize
+                        || android.os.SystemClock.elapsedRealtime() - pendingSince > 60000) return false;
+                filename = pendingName;
+                mime = pendingMime;
+                clearPendingFile();
             }
+            notice("已保存：" + saveDownload(filename, mime, source, length));
+            return true;
         }
 
-        private String saveDownload(String filename, String mimeType, InputStream source) throws Exception {
+        private String saveDownload(String filename, String mimeType, InputStream source, long length) throws Exception {
             String safeName = (filename == null ? "" : filename.trim()).replaceAll("[<>:\"/\\\\|?*]", "_");
             if (safeName.isEmpty() || safeName.equals(".") || safeName.equals("..")) safeName = "galgame-export.bin";
             String mime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/octet-stream" : mimeType;
@@ -475,11 +462,11 @@ public final class MainActivity extends Activity {
                 try {
                     try (OutputStream output = resolver.openOutputStream(uri)) {
                         if (output == null) throw new IllegalStateException("无法写入下载文件");
-                        copy(source, output);
+                        copy(source, output, length);
                     }
                     ContentValues finished = new ContentValues();
                     finished.put(MediaStore.Downloads.IS_PENDING, 0);
-                    resolver.update(uri, finished, null, null);
+                    if (resolver.update(uri, finished, null, null) != 1) throw new java.io.IOException("无法完成下载");
                 } catch (Exception e) {
                     resolver.delete(uri, null, null);
                     throw e;
@@ -488,9 +475,16 @@ public final class MainActivity extends Activity {
             }
             File directory = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "gAlgame");
             if (!directory.exists() && !directory.mkdirs()) directory = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (directory == null) throw new java.io.IOException("无可用的下载目录");
             File target = new File(directory, safeName);
+            int dot = safeName.lastIndexOf('.');
+            String base = dot > 0 ? safeName.substring(0, dot) : safeName;
+            String ext = dot > 0 ? safeName.substring(dot) : "";
+            for (int i = 1; !target.createNewFile(); ++i) {
+                target = new File(directory, base + " (" + i + ")" + ext);
+            }
             try (OutputStream output = new FileOutputStream(target)) {
-                copy(source, output);
+                copy(source, output, length);
             } catch (Exception e) {
                 target.delete();
                 throw e;
@@ -498,10 +492,14 @@ public final class MainActivity extends Activity {
             return target.getAbsolutePath();
         }
 
-        private void copy(InputStream source, OutputStream output) throws Exception {
+        private void copy(InputStream source, OutputStream output, long remaining) throws Exception {
             byte[] buffer = new byte[65536];
-            int read;
-            while ((read = source.read(buffer)) != -1) output.write(buffer, 0, read);
+            while (remaining > 0) {
+                int read = source.read(buffer, 0, (int)Math.min(remaining, buffer.length));
+                if (read < 0) throw new java.io.EOFException("下载中断");
+                output.write(buffer, 0, read);
+                remaining -= read;
+            }
             output.flush();
         }
 

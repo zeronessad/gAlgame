@@ -11,6 +11,13 @@ const safeRelFile = rel => {
   return s;
 };
 
+/**
+ * Native tooling (GARbro .exe/.dll under bin/) ships inside the distributable .zip so the
+ * plugin can be placed into plugins/ by hand, but it is never extracted into the workspace:
+ * the installer only restores manifest-level capabilities.
+ */
+const portablePluginFile = name => !/^bin\//i.test(name) && !/\.(?:exe|dll|dat|idx|lst|pdb|so|dylib)$/i.test(name);
+
 const safeEntryModule = val => {
   if (typeof val !== 'string') return '';
   const s = val.trim();
@@ -150,7 +157,7 @@ export async function unpackPluginZip(zipBytes) {
   const files = await readZip(zipBytes, {
     maxEntries: 2000,
     maxBytes: 256 * 1024 * 1024,
-    filter: name => !/^bin\//i.test(name) && !/\.(?:exe|dll|dat|idx|lst|pdb|so|dylib)$/i.test(name)
+    filter: portablePluginFile
   });
   const paths = Object.keys(files);
   const manifestPath = paths.find(p => p === 'manifest.json')
@@ -284,6 +291,19 @@ export function collectActivePluginCapabilities(plugins = []) {
     themes: active.flatMap(p => p.themes || []),
     subWorlds: active.flatMap(p => (p.subWorlds || []).map(sw => ({ ...sw, pluginName: p.name })))
   };
+}
+
+/**
+ * Follow-up notes surfaced after a plugin installs. A .zip carries the native tooling for a
+ * manual plugins/ install, but the installer only restores manifest-level capabilities, so the
+ * user has to be told where the executables actually come from.
+ */
+export function pluginInstallNotices(plugin) {
+  const notices = [];
+  if (plugin?.binaryDirs?.length) {
+    notices.push(`本机工具（${plugin.binaryDirs.join('、')}）不会随插件库安装，需在 plugins/ 目录中保留对应可执行文件`);
+  }
+  return notices;
 }
 
 export function summarizePluginCapabilities(p) {

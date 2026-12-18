@@ -1,6 +1,6 @@
 import { createZip, readZip } from './zip.js';
 import { isValidStoryFlagKey } from './engine.js';
-import { isGameMedia, mediaLabels, mediaType } from './game-media.js';
+import { isGameMedia, mediaLabels, mediaType, parseMediaReference, mediaReference } from './game-media.js';
 export { mediaType };
 
 export const GAME_SCHEMA = 'galgame-game/1';
@@ -104,10 +104,66 @@ export function validateGame(manifest, graph) {
 
 export const GAME_MAX_BYTES = 1024 * 1024 * 1024;
 const gameMaxEntries = 30000;
-export const readGameEntries = input => readZip(input, { asMap: true, asBlobs: input instanceof Blob, maxEntries: gameMaxEntries, maxBytes: GAME_MAX_BYTES });
+// Large archives take seconds to checksum. Keep that work off the thread
+// driving the stage. Blob handles can be cloned without copying all the bytes.
+async function archiveJob(operation, input, options, bytes, progress) {
+  const local = () => operation === 'read' ? readZip(input, { ...options, progress }) : createZip(input, options);
+  if (bytes < 16 * 1024 * 1024 || typeof Worker !== 'function') return local();
+  let worker, channel;
+  try {
+    worker = new Worker(new URL('./archive-worker.js', import.meta.url), { type: 'module' });
+    return await new Promise((resolve, reject) => {
+      const files = new Map();
+      let pending = Promise.resolve();
+      let stopped = false;
+      const addEntries = async ({ entries, progress: percent }) => {
+        if (stopped) return;
+        let start = performance.now();
+        for (const [path, value] of entries) {
+          files.set(path, Array.isArray(value) ? input.slice(value[0], value[1], mediaType(path)) : value);
+          if (performance.now() - start < 6) continue;
+          // Yield without the nested timer delay on older Android WebViews.
+          channel ??= new MessageChannel();
+          await new Promise(resume => {
+            channel.port1.onmessage = resume;
+            channel.port2.postMessage(0);
+          });
+          if (stopped) return;
+          start = performance.now();
+        }
+        progress?.(percent);
+        if (percent === 100) resolve(files);
+      };
+      const fail = error => { stopped = true; reject(error); };
+      worker.onmessage = ({ data }) => {
+        if (data.error) fail(new Error(data.error));
+        else if (data.entries) pending = pending.then(() => addEntries(data)).catch(fail);
+        else resolve(data.result);
+      };
+      // Older WebViews can construct a worker but fail to load ES modules.
+      // Only retry infrastructure failures, never an invalid ZIP.
+      worker.onerror = event => { event.preventDefault(); stopped = true; worker.terminate(); resolve(local()); };
+      worker.onmessageerror = () => fail(new Error('无法读取 ZIP 处理结果'));
+      worker.postMessage({ operation, input, options });
+    });
+  } catch (error) {
+    if (!worker || error.name === 'DataCloneError') return local();
+    throw error;
+  } finally {
+    worker?.terminate();
+    channel?.port1.close();
+    channel?.port2.close();
+  }
+}
 
-export async function selectGameFiles(files) {
-  if (files.length === 1 && /\.zip$/i.test(files[0].name)) return readGameEntries(files[0]);
+export async function readGameEntries(input, progress) {
+  const isFile = input instanceof Blob;
+  return archiveJob('read', input, { asMap: true, asBlobs: isFile, maxEntries: gameMaxEntries, maxBytes: GAME_MAX_BYTES },
+    isFile ? input.size : 0, progress);
+}
+
+export async function selectGameFiles(files, progress) {
+  if (files.length === 1 && /\.zip$/i.test(files[0].name)) return readGameEntries(files[0], progress);
   if (files.length > 1 && files.some(file => /\.zip$/i.test(file.name) && !file.webkitRelativePath)) {
     throw new Error('请单独选择一个 ZIP 包');
   }
@@ -121,6 +177,27 @@ export async function selectGameFiles(files) {
 }
 
 const loreParts = ['world', 'subworlds', 'characters', 'protagonist'];
+
+// Story cards and timeline snapshots may contain live device bindings. Only
+// portable graphs can supply bindings, never a local ID or a connection copied
+// from a previous installation. Keep arbitrary numeric flags and asset aliases.
+const localFields = new Set([
+  'modelOverrides', 'gameMediaId', 'imageWorkflowId', 'ttsWorkflowId', 'decisionWorkflowId',
+  'apiKey', 'api_key', 'baseUrl', 'endpointUrl', 'authorization', 'Authorization',
+  'headers', 'customHeaders', 'requestHeaders', 'requestTemplate', 'responseTemplate', 'directChat'
+]);
+const artworkFields = new Set(['avatar', 'portrait', 'cover', 'assetCover', 'reference', 'image', 'bg', 'background']);
+function portableValue(key, value) {
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (localFields.has(key) && !(typeof value === 'string' && /^media\/(bg|sprites|audio|other)\//.test(value))) return undefined;
+  if (artworkFields.has(key)) {
+    const ref = parseMediaReference(value);
+    if (ref) return key === 'bg' || key === 'background' ? mediaReference('@this', ref.path) : ref.path;
+  }
+  return value;
+}
+const portableJson = value => JSON.stringify(value, portableValue);
+
 export async function unpackGameZip(input) {
   return unpackGameZipFromEntries(await readGameEntries(input));
 }
@@ -129,7 +206,10 @@ export async function unpackGameZipFromEntries(files) {
   const decode = async name => {
     const value = files.get(name);
     if (!value) throw new Error('游戏包缺少必要的文件');
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(value instanceof Blob ? await value.arrayBuffer() : value));
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(value instanceof Blob ? await value.arrayBuffer() : value);
+    // Keep large original script graphs on JSON.parse's fast path. Graph
+    // nodes are script commands and never loaded as connection settings.
+    return JSON.parse(text, name === 'script/graph.json' ? undefined : portableValue);
   };
   const raw = await decode('manifest.json');
   if (raw.assets != null && !plain(raw.assets)) throw new Error('游戏资源索引无效');
@@ -147,7 +227,9 @@ export async function unpackGameZipFromEntries(files) {
   const media = new Map();
   for (const path of new Set(Object.values(manifest.assets))) {
     if (!files.has(path)) throw new Error('游戏包缺少索引中的素材');
-    media.set(path, new Blob([files.get(path)], { type: mediaType(path) }));
+    const entry = files.get(path);
+    const type = mediaType(path);
+    media.set(path, entry instanceof Blob && entry.type === type ? entry : new Blob([entry], { type }));
   }
   const lore = {};
   for (const k of loreParts) if (files.has(`lore/${k}.json`)) lore[k] = await decode(`lore/${k}.json`);
@@ -157,9 +239,9 @@ export async function unpackGameZipFromEntries(files) {
 
 export async function packGameZip({ manifest, graph, media, lore = {}, timeline }, { asBlob = false } = {}) {
   ({ manifest, graph } = validateGame(manifest, graph));
-  const files = { 'manifest.json': JSON.stringify(manifest), 'script/graph.json': JSON.stringify(graph) };
-  for (const k of loreParts) if (lore[k] != null) files[`lore/${k}.json`] = JSON.stringify(lore[k]);
-  if (timeline) files['script/timeline.json'] = JSON.stringify(timeline);
+  const files = { 'manifest.json': portableJson(manifest), 'script/graph.json': portableJson(graph) };
+  for (const k of loreParts) if (lore[k] != null) files[`lore/${k}.json`] = portableJson(lore[k]);
+  if (timeline) files['script/timeline.json'] = portableJson(timeline);
   for (const path of new Set(Object.values(manifest.assets))) {
     const asset = media.get(path);
     if (!asset) throw new Error('游戏包缺少索引中的素材');
@@ -169,7 +251,7 @@ export async function packGameZip({ manifest, graph, media, lore = {}, timeline 
   const entries = Object.values(files);
   const bytes = entries.reduce((total, entry) => total + (typeof entry === 'string' ? encoder.encode(entry).byteLength : entry.size ?? entry.byteLength), 0);
   if (entries.length > gameMaxEntries || bytes > GAME_MAX_BYTES) throw new Error('游戏 ZIP 超过可导入的条目数或体积上限');
-  return createZip(files, { compress: false, asBlob });
+  return archiveJob('write', files, { compress: false, asBlob }, asBlob ? bytes : 0);
 }
 
 const graphs = new WeakMap();
@@ -216,63 +298,117 @@ export function replayNode(game, cursor) {
   return nodesFor(game.graph).get(cursor.nodeId);
 }
 
-export function advanceReplay(game, current, choiceIndex) {
-  const n = replayNode(game, current);
-  const options = visibleChoices(n, current.flags);
-  const choice = options[choiceIndex];
-  if ((options.length || choiceIndex != null) && !choice) return null;
-  const target = choice?.targetNodeId ?? n.nextNodeId;
+// A step only mutates its own cursor. During reconstruction, append to one path
+// instead of cloning every prefix of a long script.
+function stepReplay(game, cursor, choice) {
+  const node = replayNode(game, cursor);
+  const target = choice?.targetNodeId ?? node.nextNodeId;
   if (target == null) return null;
-  const cursor = structuredClone(current);
+  if (cursor.path.length && choice && node.choices.some(c => c !== choice && c.targetNodeId === target)) {
+    (cursor.choiceIndices ||= {})[cursor.path.length - 1] = node.choices.indexOf(choice);
+  }
   for (const [k, v] of Object.entries(choice?.effects ?? {})) cursor.flags[k] = (Object.hasOwn(cursor.flags, k) ? cursor.flags[k] : 0) + v;
-  Object.assign(cursor.stage, { voice: '', sfx: '' });
   return enter(game, cursor, target);
 }
 
-export function replayReachedNode(game, path, target) {
+export function advanceReplay(game, current, choiceIndex) {
+  const options = visibleChoices(replayNode(game, current), current.flags);
+  const choice = options[choiceIndex];
+  if ((options.length || choiceIndex != null) && !choice) return null;
+  const { path, ...rest } = current;
+  return stepReplay(game, { ...structuredClone(rest), path: path.slice() }, choice);
+}
+
+function withSharedInterludes(cursor, source) {
+  if (!source?.interludes?.length) return cursor;
+  let shared = 0;
+  while (shared < cursor.path.length && cursor.path[shared] === source.path[shared]
+    && cursor.choiceIndices?.[shared - 1] === source.choiceIndices?.[shared - 1]) shared++;
+  cursor.interludes = structuredClone(source.interludes.filter(entry =>
+    entry.pathIndex < shared && cursor.path[entry.pathIndex] === entry.nodeId));
+  return cursor;
+}
+
+export function replayReachedNode(game, path, target, source = game.replay) {
   const end = path.lastIndexOf(target);
   if (end < 0) return null;
-  let current = startReplay(game, path[0]);
-  const matches = (cursor, offset) => cursor && cursor.path.length <= end + 1
-    && cursor.path.slice(offset).every((id, i) => id === path[offset + i]);
-  if (!matches(current, 0)) return null;
-  while (current.path.length < end + 1) {
-    const choices = visibleChoices(replayNode(game, current), current.flags);
-    const next = [...(choices.length ? choices.keys() : [undefined])]
-      .map(index => advanceReplay(game, current, index)).find(cursor => matches(cursor, current.path.length));
-    if (!next) return null;
-    current = next;
+  const current = startReplay(game, path[0]);
+  const matches = offset => {
+    if (current.path.length > end + 1) return false;
+    for (let i = offset; i < current.path.length; i++) if (current.path[i] !== path[i]) return false;
+    return true;
+  };
+  if (!matches(0)) return null;
+  while (current.path.length <= end) {
+    const offset = current.path.length;
+    const node = replayNode(game, current);
+    const choices = visibleChoices(node, current.flags);
+    const recorded = source?.choiceIndices?.[offset - 1];
+    const choice = choices.find(c => c.targetNodeId === path[offset] && (recorded == null || node.choices[recorded] === c));
+    if (choices.length && !choice) return null;
+    if (!stepReplay(game, current, choice) || !matches(offset)) return null;
   }
-  return current;
+  return withSharedInterludes(current, source);
+}
+
+// Search only execution state. Scenery never controls a branch. Each queued
+// cursor owns just its new segment and shares the preceding path by reference.
+function searchRoute(game, start, target) {
+  const limit = Math.min(250000, Math.max(8192, game.graph.nodes.length * 4));
+  const queue = [{ cursor: start, before: null }];
+  const seen = new Set();
+  for (let i = 0; i < queue.length; i++) {
+    const { cursor, before } = queue[i];
+    queue[i] = null;
+    if (cursor.nodeId === target) {
+      const segments = [cursor.path];
+      const choiceIndices = {};
+      for (let link = before; link; link = link.before) {
+        segments.push(link.path);
+        if (link.choiceIndex != null) choiceIndices[link.offset] = link.choiceIndex;
+      }
+      const path = segments.reverse().flat();
+      const result = { nodeId: target, flags: cursor.flags, stage: cursor.stage, stack: cursor.stack, path };
+      if (start.choiceIndices || Object.keys(choiceIndices).length) result.choiceIndices = { ...start.choiceIndices, ...choiceIndices };
+      return withSharedInterludes(result, start);
+    }
+    const key = JSON.stringify([cursor.nodeId, cursor.flags, cursor.stack]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const node = replayNode(game, cursor);
+    const choices = visibleChoices(node, cursor.flags);
+    for (const choice of choices.length ? choices : [undefined]) {
+      if (queue.length >= limit || cursor.stack.length > 512) throw new Error('剧本分支或循环过多，请先沿目标路线推进剧情');
+      // enter() replaces sprite arrays before changing them.
+      const next = stepReplay(game, { nodeId: cursor.nodeId, flags: { ...cursor.flags }, stage: { ...cursor.stage }, stack: cursor.stack.slice(), path: [] }, choice);
+      if (next) {
+        const offset = (before?.offset ?? -1) + cursor.path.length;
+        const choiceIndex = choice && node.choices.some(c => c !== choice && c.targetNodeId === choice.targetNodeId) ? node.choices.indexOf(choice) : undefined;
+        queue.push({ cursor: next, before: { path: cursor.path, before, offset, choiceIndex } });
+      }
+    }
+  }
+  return null;
 }
 
 export function jumpReplay(game, target) {
-  if (game.replay?.nodeId === target) return structuredClone(game.replay);
-  const activePath = game.replay?.path || [];
-  const active = game.replayHistory?.findLast(c => c.nodeId === target && c.path.every((id, i) => id === activePath[i]));
-  if (active) return structuredClone(active);
-  if (activePath.includes(target)) {
+  if (!nodesFor(game.graph).has(target)) throw new Error('无法定位剧本节点');
+  const source = game.replay;
+  if (source?.nodeId === target) return structuredClone(source);
+  const activePath = source?.path || [];
+  const index = activePath.lastIndexOf(target);
+  if (index >= 0) {
+    const cached = game.replayHistory?.findLast(c => c.nodeId === target && c.path.length === index + 1
+      && c.path.every((id, i) => id === activePath[i]));
+    if (cached) return withSharedInterludes(structuredClone(cached), source);
     const replay = replayReachedNode(game, activePath, target);
     if (replay) return replay;
   }
-  const visited = game.replayHistory?.findLast(c => c.nodeId === target);
-  if (visited) return structuredClone(visited);
-  const initial = startReplay(game);
-  const queue = [initial];
-  const seen = new Set();
-  for (let i = 0; i < queue.length && i < 5000; i++) {
-    const cursor = queue[i];
-    if (cursor.nodeId === target) return cursor;
-    const key = JSON.stringify([cursor.nodeId, cursor.flags, cursor.stack, cursor.stage]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const choices = visibleChoices(replayNode(game, cursor), cursor.flags);
-    for (const index of choices.length ? choices.keys() : [undefined]) {
-      const next = advanceReplay(game, cursor, index);
-      if (next) queue.push(next);
-    }
+  if (source) {
+    const next = searchRoute(game, source, target);
+    if (next) return next;
   }
-  const detached = startReplay(game, target);
-  detached.detached = true;
-  return detached;
+  const replay = searchRoute(game, startReplay(game), target);
+  if (!replay) throw new Error('目标节点不可达，已保留原剧情和数值');
+  return withSharedInterludes(replay, source);
 }

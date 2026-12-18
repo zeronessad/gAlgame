@@ -10,8 +10,26 @@ const CRC_TABLE = (() => {
   return tbl;
 })();
 
+// Slice by eight so large, uncompressed media entries need only one
+// dependent lookup chain per eight bytes. The tail handles unaligned slices.
+const crcSlices = [CRC_TABLE];
+for (let i = 1; i < 8; i++) {
+  crcSlices.push(crcSlices[i - 1].map(c => CRC_TABLE[c & 255] ^ (c >>> 8)));
+}
+const [t0, t1, t2, t3, t4, t5, t6, t7] = crcSlices;
 function updateCrc(c, bytes) {
-  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  let i = 0;
+  if (bytes.length >= 64 && bytes.BYTES_PER_ELEMENT === 1) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const end = bytes.length - 7;
+    for (; i < end; i += 8) {
+      const a = c ^ view.getUint32(i, true);
+      const b = view.getUint32(i + 4, true);
+      c = t7[a & 255] ^ t6[(a >>> 8) & 255] ^ t5[(a >>> 16) & 255] ^ t4[a >>> 24]
+        ^ t3[b & 255] ^ t2[(b >>> 8) & 255] ^ t1[(b >>> 16) & 255] ^ t0[b >>> 24];
+    }
+  }
+  for (; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8);
   return c;
 }
 
@@ -54,16 +72,18 @@ async function runStream(bytes, StreamCtor, format, limit = Infinity) {
   const reader = stream.getReader();
   const chunks = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > limit) {
-      await reader.cancel();
-      throw new Error('压缩数据展开后超过声明或允许的大小');
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        throw new Error('压缩数据展开后超过声明或允许的大小');
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
-  }
+  } finally { reader.releaseLock(); }
   const out = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -103,7 +123,10 @@ export async function createZip(files, { compress = true, asBlob = false } = {})
   const centralParts = [];
   let offset = 0;
 
-  for (const entry of entries) {
+  // Group small IndexedDB files into bounded reads. A long voice archive
+  // otherwise pays one round-trip to Chromium's Blob store per line.
+  const sums = new Map();
+  for (const [index, entry] of entries.entries()) {
     const cleanName = String(entry.name || '').replace(/^\/+/, '');
     if (!cleanName || cleanName.includes('..')) throw new Error(`非法 ZIP 文件路径：${entry.name}`);
     const nameBytes = enc.encode(cleanName);
@@ -114,7 +137,27 @@ export async function createZip(files, { compress = true, asBlob = false } = {})
 
     const isBlob = rawBytes instanceof Blob;
     const rawSize = isBlob ? rawBytes.size : rawBytes.length;
-    const sum = isBlob ? await blobCrc(rawBytes) : crc32(rawBytes);
+    if (isBlob && !sums.has(index)) {
+      const group = [rawBytes];
+      let size = rawSize;
+      for (let j = index + 1; j < entries.length && group.length < 64; j++) {
+        const next = entries[j].data;
+        if (!(next instanceof Blob) || size + next.size > 4 * 1024 * 1024) break;
+        group.push(next);
+        size += next.size;
+      }
+      if (group.length === 1) sums.set(index, await blobCrc(rawBytes));
+      else {
+        const bytes = new Uint8Array(await new Blob(group).arrayBuffer());
+        let start = 0;
+        for (const [i, blob] of group.entries()) {
+          sums.set(index + i, crc32(bytes.subarray(start, start + blob.size)));
+          start += blob.size;
+        }
+      }
+    }
+    const sum = isBlob ? sums.get(index) : crc32(rawBytes);
+    sums.delete(index);
     let method = 0;
     let payload = rawBytes;
     if (compress && !isBlob && rawSize > 64) {
@@ -199,7 +242,7 @@ export async function createZip(files, { compress = true, asBlob = false } = {})
 /**
  * Parse a standard .zip archive into { [filename]: Uint8Array }.
  */
-export async function readZip(bytes, { maxEntries = 500, maxBytes = 48 * 1024 * 1024, asMap = false, asBlobs = false, filter = null } = {}) {
+export async function readZip(bytes, { maxEntries = 500, maxBytes = 48 * 1024 * 1024, asMap = false, asBlobs = false, filter = null, progress, storedRanges = false, onEntry } = {}) {
   const file = bytes instanceof Blob ? bytes : null;
   const u8 = file ? null : bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const length = file?.size ?? u8.length;
@@ -242,6 +285,7 @@ export async function readZip(bytes, { maxEntries = 500, maxBytes = 48 * 1024 * 
   const files = new Map();
   let pos = 0;
   let totalUncompressed = 0;
+  let previousProgress = 0;
   for (let i = 0; i < count; i++) {
     if (pos + 46 > central.length || dv.getUint32(pos, true) !== 0x02014b50) throw new Error('ZIP 中央目录格式无效');
     const flags = dv.getUint16(pos + 8, true);
@@ -266,21 +310,35 @@ export async function readZip(bytes, { maxEntries = 500, maxBytes = 48 * 1024 * 
     const lv = new DataView(header.buffer, header.byteOffset, header.byteLength);
     if (lv.getUint32(0, true) !== 0x04034b50 || (lv.getUint16(6, true) & 1)) throw new Error(`ZIP 条目损坏：${normalized}`);
     const start = localOffset + 30 + lv.getUint16(26, true) + lv.getUint16(28, true);
-    if (start + compSize > cdOffset) throw new Error(`ZIP 条目越界：${normalized}`);
+    if (start + compSize > cdOffset || (method === 0 && compSize !== uncompSize)) throw new Error(`ZIP 条目越界：${normalized}`);
     let raw;
-    if (method === 0 && file && asBlobs) raw = file.slice(start, start + compSize);
-    else if (method === 0) raw = await readLocal(start, compSize);
-    else if (method === 8) raw = await inflate(await readLocal(start, compSize), 'deflate-raw', uncompSize);
-    else throw new Error(`不支持的 ZIP 压缩算法（method=${method}）`);
-    const isBlob = raw instanceof Blob;
-    if ((isBlob ? raw.size : raw.length) !== uncompSize) throw new Error(`ZIP 文件校验失败：${normalized}`);
-    const checksum = isBlob
-      ? (compSize > readWindow / 2 ? await blobCrc(raw) : crc32(await readLocal(start, compSize)))
-      : crc32(raw);
-    if (checksum !== expectedCrc) throw new Error(`ZIP 文件校验失败：${normalized}`);
-    if (asBlobs && !isBlob) raw = new Blob([raw]);
-    else if (file && !asBlobs && method === 0) raw = raw.slice();
+    if (method === 0 && file && asBlobs) {
+      const end = start + compSize;
+      const checksum = compSize > readWindow / 2
+        ? await blobCrc(file.slice(start, end))
+        : crc32(await readLocal(start, compSize));
+      if (checksum !== expectedCrc) throw new Error(`ZIP 文件校验失败：${normalized}`);
+      // Workers can send offsets instead of thousands of Blob handles.
+      raw = storedRanges ? [start, end] : file.slice(start, end);
+    } else {
+      if (method === 0) raw = await readLocal(start, compSize);
+      else if (method === 8) raw = await inflate(await readLocal(start, compSize), 'deflate-raw', uncompSize);
+      else throw new Error(`不支持的 ZIP 压缩算法（method=${method}）`);
+      if (raw.length !== uncompSize || crc32(raw) !== expectedCrc) throw new Error(`ZIP 文件校验失败：${normalized}`);
+      if (asBlobs) raw = new Blob([raw]);
+      else if (file && method === 0) raw = raw.slice();
+    }
     files.set(normalized, raw);
+    onEntry?.(normalized, raw);
+    if (progress) {
+      const percent = Math.floor((i + 1) * 100 / count);
+      if (percent < 100 && percent >= previousProgress + 2) {
+        progress(percent);
+        previousProgress = percent;
+      }
+    }
   }
+  // Ignore directory and filtered records, but always signal successful EOF once.
+  progress?.(100);
   return asMap ? files : Object.fromEntries(files);
 }

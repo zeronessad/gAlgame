@@ -1,7 +1,8 @@
 // Standalone Android APK bridge: routes provider requests through the local loopback HTTP relay
 // so all OpenAI / Anthropic / Gemini / SDXL / TTS providers and SSE streams run CORS-free on-device.
-import { generateText, streamText, generateImages, processImageExternal, generateSpeech, processAudioExternal,
+import { listModels, generateText, streamText, generateImages, processImageExternal, generateSpeech, enrollVoice, processAudioExternal,
   generateEmbeddings, evaluateDecision, listMcpTools, callMcpTool } from './providers.js';
+import { signalWithTimeout } from './request-signal.js';
 
 export async function androidProxyFetch(url, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
@@ -64,8 +65,7 @@ async function collectMcpContext(servers, signal) {
     if (work.length >= 6) break;
   }
   if (!work.length) return { context: '', items: [] };
-  const timeout = AbortSignal.timeout(5000);
-  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const requestSignal = signalWithTimeout(signal, 5000);
   const results = await Promise.allSettled(work.map(async ({ server, tool }) => {
     const result = await callMcpTool(httpMcpConfig(server), tool.toolName, tool.args, requestSignal, androidProxyFetch);
     return { serverName: server.name, label: tool.label || tool.toolName, text: String(result || '').trim().slice(0, 1200) };
@@ -87,10 +87,11 @@ async function androidChatMessages(payload, signal) {
 }
 
 export async function androidApiCall(path, payload, signal) {
+  if (path === 'models') return listModels(payload.config, signal, androidProxyFetch);
   if (path === 'mcp/external/list-tools') {
     const config = httpMcpConfig(payload.server);
-    const timeout = AbortSignal.timeout(Math.min(120, Math.max(5, Number(config.mcpTimeout) || 15)) * 1000);
-    return { tools: await listMcpTools(config, signal ? AbortSignal.any([signal, timeout]) : timeout, androidProxyFetch) };
+    const timeoutMs = Math.min(120, Math.max(5, Number(config.mcpTimeout) || 15)) * 1000;
+    return { tools: await listMcpTools(config, signalWithTimeout(signal, timeoutMs), androidProxyFetch) };
   }
   if (path === 'mcp/external/call-tool') {
     return { result: await callMcpTool(httpMcpConfig(payload.server), payload.toolName, payload.arguments, signal, androidProxyFetch) };
@@ -111,6 +112,7 @@ export async function androidApiCall(path, payload, signal) {
     const image = await processImageExternal(payload.config, payload.image, signal, androidProxyFetch);
     return { image };
   }
+  if (path === 'voice-enroll') return enrollVoice(payload, signal, androidProxyFetch);
   if (path === 'tts') {
     const audio = await generateSpeech(payload.config, payload.text, signal, androidProxyFetch);
     return new Blob([audio.bytes], { type: audio.mime });

@@ -4,7 +4,13 @@ gAlgame 是一款本地优先的 AI 视觉小说工作台，支持桌面浏览�
 
 ## 快速启动
 
-需要 [Node.js 22 或更高版本](https://nodejs.org/) 和现代浏览器。项目没有 npm 依赖。
+**v0.0.3**　[下载 WebUI](https://github.com/zeronessad/gAlgame/releases/download/v0.0.3/gAlgame-WebUI-0.0.3.zip) · [下载 Android APK](https://github.com/zeronessad/gAlgame/releases/download/v0.0.3/gAlgame-0.0.3.apk) · [更新说明](https://github.com/zeronessad/gAlgame/releases/tag/v0.0.3)
+
+安装 [Node.js 22 或更高版本](https://nodejs.org/) 后，完整解压 WebUI。Windows 用户可以双击 `start-webui.bat`，其他系统在解压目录运行 `npm start`。更新已有项目时请保留本地 `config.json`。
+
+启动后可在[本机状态页](http://127.0.0.1:721/api/health)查看 WebUI 版本。更新代码后，重启本地服务并刷新页面即可。请沿用原来的主机名和端口，以便读取浏览器中的存档。
+
+也可以通过 Git 获取源码。WebUI 无需安装 npm 依赖。
 
 ```sh
 git clone https://github.com/zeronessad/gAlgame.git
@@ -12,7 +18,7 @@ cd gAlgame
 npm start
 ```
 
-打开 [http://127.0.0.1:721](http://127.0.0.1:721)。Windows 用户也可以双击 [start-webui.bat](start-webui.bat)。服务默认只监听本机，可以用环境变量 `PORT` 修改端口。
+打开 [http://127.0.0.1:721](http://127.0.0.1:721)。服务默认只监听本机，可以用环境变量 `PORT` 修改端口。
 
 1. 在「故事库」点击「新建」创建故事，或通过「导入」载入你有权使用的剧本和作品包。
 2. 在时间轴编辑对白、选项、数值判定、汇流和结局，然后从开篇进入舞台。
@@ -26,7 +32,18 @@ npm start
 - 导入标准作品 ZIP、明文剧本、PNG 或 JSON 角色卡及世界书。
 - 对话预设可导入 Tavo 和 SillyTavern 的 JSON 规则。项目支持常用宏及受限的 EJS 模板语法，具体行为见 [模板实现](src/prompt-template.js)。
 
-设置、存档和导入的素材保存在当前浏览器或应用内。清理应用数据或更换设备前，可以先从应用导出备份。
+存档和导入的素材保存在当前浏览器或应用内。清理应用数据或更换设备前，请先导出备份。
+
+### 本地配置
+
+桌面 WebUI 在项目根目录的 `config.json` 保存模型连接、运行模式、流式输出、记忆长度和背景音乐音量。首次加载工作台时会创建或迁移该文件。安卓端在应用私有存储中保存同类设置。
+
+- 在「模型与连接」保存修改，下次启动会读回。也可以编辑文件后刷新页面。若文件已被其他窗口修改，请刷新后重新编辑。
+- 六类服务各有独立的 `baseUrl`、`model` 和 `apiKey`。使用自定义 HTTP 协议时，在 `baseUrl` 填完整接口地址。
+- `llm` 管理对话，`image` 管理默认生图节点，`tts` 管理默认语音合成节点。角色可以沿用默认连接并保留自己的音色。
+- `memoryLlm.enabled` 为 `false` 时使用对话模型总结记忆。`vector.localLexical` 为 `true` 时使用本地字词检索。切换到远程向量模型需要配置支持 embeddings 的服务。`decision` 管理决策连接。
+- `workflows` 保存独立节点的连接或继承标记，`characters` 保存角色专属对话连接，`preferences` 保存通用偏好。
+- **密钥在本机以明文保存。** 同一项目的本地 WebUI 共用配置。请勿分享项目目录中的 `config.json`。此文件已加入 Git 忽略列表，不随作品包导出。清空某个密钥并保存即可删除该处的值，其他独立连接不受影响。
 
 ## 开发与构建
 
@@ -52,7 +69,7 @@ npm test
 
 ### 可选解包工具
 
-仓库提供解包插件源码。需要 Windows 外部解包适配器时，可自行从 [GARbro 上游](https://github.com/crskycode/GARbro) 获取工具，并在解包器中选择兼容的可执行文件。预置字体也可通过应用的自定义字体功能替换。
+仓库提供解包插件源码。需要 Windows 外部解包适配器时，可自行从 [GARbro 上游](https://github.com/crskycode/GARbro) 获取工具，并在解包器中选择兼容的可执行文件。公开版内置 [Google Sans Flex](assets/bundled-fonts/google-sans-flex-OFL.txt) 和 [思源宋体](assets/bundled-fonts/noto-serif-sc-OFL.txt)，均按各自附带的 SIL OFL 许可分发。萝莉体可在「外观与主题」中导入。自行构建时，放入本地 `assets/fonts/loli.ttf` 的字体也会随 APK 打包。
 
 ## 许可证与素材
 

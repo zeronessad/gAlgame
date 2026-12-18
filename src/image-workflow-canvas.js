@@ -1,5 +1,5 @@
 import { icon, disconnectCross } from './icons.js';
-import { mountWorkflowTouch } from './workflow-touch.js';
+import { mountWorkflowTouch, observeTouchCanvas } from './workflow-touch.js';
 import {
   DEFAULT_IMAGE_WORKFLOW_ID,
   IMAGE_ASPECT_RATIOS,
@@ -21,7 +21,7 @@ import {
 } from './workflow-diagnostics.js';
 import {
   MIN_WORKFLOW_ZOOM, WORKFLOW_NODE_WIDTH, WORKFLOW_NODE_HEIGHT, fitWorkflowViewport, normalizeWorkflowEdgeLabel,
-  workflowConnectionSource, workflowConnectionTarget
+  workflowConnectionSource, workflowConnectionTarget, workflowDragEdges
 } from './workflow-layout.js';
 
 const IMAGE_BADGE_LABELS = {
@@ -57,6 +57,16 @@ function bezierPath(x1, y1, x2, y2) {
   };
 }
 
+export async function readReferenceFile(file) {
+  if (!file?.size || file.size > 12 * 1024 * 1024) throw new Error('请上传 12 MB 以内的 PNG、JPEG 或 WebP 图片');
+  const data = await fileToDataUrl(file);
+  if (!isWorkflowReferenceImage(data)) throw new Error('参考图需要 PNG、JPEG 或 WebP 格式');
+  const image = new Image();
+  image.src = data;
+  try { await image.decode(); } catch { throw new Error('参考图无法解码，请重新选择图片'); }
+  return data;
+}
+
 function fileToDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -89,6 +99,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
   const getWorkflows = () => hooks.getSettings?.()?.imageWorkflows || [];
   const getPresets = () => hooks.getPresets?.() || hooks.getSettings?.()?.imageWorkflowPresets || [];
 
+  const autoFit = observeTouchCanvas(() => getWf()?.viewport, () => fitView(null), () => dragState);
   function renderStudio() {
     const wf = getWf();
     if (!wf) return;
@@ -170,6 +181,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       </div>
     `;
 
+    autoFit.watch(container.querySelector('.rf-canvas-shell'));
     syncViewportTransform();
     renderNodes();
     renderEdges();
@@ -297,7 +309,23 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
     renderEdges();
   }
 
-  function renderOutputGalleryHtml(images = [], targetLibrary = 'gallery') {
+  function renderImageTarget(output) {
+    if (!output) return '<p class="muted">添加结果预览节点后可保留图片。</p>';
+    const { packs, packId, destinations } = hooks.getImageDestinations(output.data.targetPackId);
+    if (!packs.length) return '<p class="muted">暂无素材包，请先在素材库新建素材包。</p>';
+    const options = (rows, value) => rows.map(([id, name]) =>
+      `<option value="${E(id)}" ${id === value ? 'selected' : ''}>${E(name)}</option>`).join('');
+    return `<label class="field"><span>素材包</span>
+      <select data-image-target="targetPackId" data-output-id="${E(output.id)}">
+        <option value="">请选择素材包</option>${options(packs.map(p => [p.id, p.name]), packId)}
+      </select></label>
+      <label class="field"><span>保留位置</span>
+      <select data-image-target="targetDestination" data-output-id="${E(output.id)}" ${packId ? '' : 'disabled'}>
+        <option value="">请选择分类</option>${options(destinations, output.data.targetDestination)}
+      </select></label>`;
+  }
+
+  function renderOutputGalleryHtml(images = [], output) {
     if (!images.length) return '';
     return `
       <div class="rf-output-grid">
@@ -305,8 +333,8 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
           <div class="rf-output-card">
             <img src="${E(img)}" alt="工作流输出 ${i + 1}" />
             <div class="rf-output-actions">
-              <button type="button" class="btn quiet compact" data-wf-action="keep-image" data-img-index="${i}" data-target-lib="${E(targetLibrary)}" ${keptIndices.has(i) ? 'disabled' : ''}>
-                ${keptIndices.has(i) ? '已保留' : (targetLibrary === 'assets' ? '保留到素材库' : '保留到相册')}
+              <button type="button" class="btn quiet compact" data-wf-action="keep-image" data-img-index="${i}" data-output-id="${E(output?.id)}" ${!output || keptIndices.has(i) ? 'disabled' : ''}>
+                ${keptIndices.has(i) ? '已保留' : '保留到素材库'}
               </button>
               <button type="button" class="btn quiet compact" data-wf-action="download-image" data-img-index="${i}">下载</button>
               <button type="button" class="btn quiet compact danger-text" data-wf-action="discard-image" data-img-index="${i}">丢弃</button>
@@ -350,7 +378,6 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
 
     const badge = bindingBadgeInfo(wf);
     const outNode = wf.nodes.find(n => n.type === 'image-output');
-    const targetLib = outNode?.data?.targetLibrary || 'gallery';
     inspector.innerHTML = `
       <div class="rf-inspector-head">
         <div>
@@ -361,7 +388,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       <div class="rf-summary-box">${E(summarizeWorkflow(wf))}</div>
       ${renderBadgeColorPickerHtml({ label: '默认标签颜色', value: wf.defaultBadgeColor || '', scope: 'workflow', resetText: '主题默认' })}
       <p class="muted" style="font-size:12px;line-height:1.6;margin:4px 0 12px">
-        点击任意节点可可视化配置参考图、生图参数（比例/采样器/LoRA）、接口协议与输出动作；密钥仅保存在当前标签页内存中。
+        点击任意节点可可视化配置参考图、生图参数（比例/采样器/LoRA）、接口协议与输出动作；密钥保存在本机。
       </p>
       <div class="rf-run-box">
         <label class="field">
@@ -379,7 +406,8 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
         ` : ''}
         ${testResult?.images?.length ? `
           <div class="rf-test-result">
-            ${renderOutputGalleryHtml(testResult.images, targetLib)}
+            ${renderImageTarget(outNode)}
+            ${renderOutputGalleryHtml(testResult.images, outNode)}
             <div class="rf-test-logs">
               ${(testResult.logs || []).map(l => `<span>${E(l.label)}：${E(l.detail)}</span>`).join('')}
             </div>
@@ -536,13 +564,13 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
             <label class="field">
               <span>API Key（本地服务可留空）</span>
               <div class="password-wrap">
-                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="仅保存在本次会话内存中" />
+                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="保存在本机，清空后保存即可删除" />
                 <button type="button" class="password-toggle" data-wf-action="toggle-pass" aria-label="显示密钥">👁</button>
               </div>
             </label>
             <label class="field">
               <span>模型名称（可选）</span>
-              <input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="如 black-forest-labs/FLUX.1-schnell" />
+              <model-picker data-kind="image"><input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="如 black-forest-labs/FLUX.1-schnell" /></model-picker>
             </label>
           </div>
           ${execMode === 'external-workflow' ? `
@@ -579,13 +607,13 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
             <label class="field">
               <span>API Key</span>
               <div class="password-wrap">
-                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="密钥仅在本次会话内使用" />
+                <input type="password" data-node-prop="apiKey" value="${E(d.apiKey || '')}" placeholder="密钥保存在本机，清空后保存即可删除" />
                 <button type="button" class="password-toggle" data-wf-action="toggle-pass" aria-label="显示密钥">👁</button>
               </div>
             </label>
             <label class="field">
               <span>模型名称</span>
-              <input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="${p === 'gemini' ? 'gemini-2.5-flash-image' : 'gpt-image-2.5-sunburst'}" />
+              <model-picker data-kind="image"><input type="text" data-node-prop="model" value="${E(d.model || '')}" placeholder="${p === 'gemini' ? 'gemini-2.5-flash-image' : 'gpt-image-2.5-sunburst'}" /></model-picker>
             </label>
           </div>
           ${p === 'openai' ? `
@@ -696,23 +724,16 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
         <label class="field"><span>附加负面词 (Negative)</span><textarea rows="2" data-node-prop="negative" placeholder="watermark, text, blurry">${E(d.negative || '')}</textarea></label>
       `;
     } else if (node.type === 'image-output') {
-      const targetLib = d.targetLibrary === 'assets' ? 'assets' : 'gallery';
       bodyHtml = `
-        <label class="field">
-          <span>保留目标位置</span>
-          <select data-node-prop="targetLibrary">
-            <option value="gallery" ${targetLib === 'gallery' ? 'selected' : ''}>CG 相册</option>
-            <option value="assets" ${targetLib === 'assets' ? 'selected' : ''}>素材库</option>
-          </select>
-        </label>
+        ${renderImageTarget(node)}
         <div class="inline-actions" style="margin:4px 0 12px">
           <button type="button" class="btn primary compact" data-wf-action="run-workflow" ${testBusy ? 'disabled' : ''}>
             ${testBusy ? '运行中…' : '立即运行并预览结果'}
           </button>
         </div>
         ${testResult?.images?.length
-          ? renderOutputGalleryHtml(testResult.images, targetLib)
-          : '<p class="muted" style="font-size:12.5px">运行工作流后，可在此直接预览成图并决定「保留到素材库/相册」、「下载保存」或「丢弃」。</p>'}
+          ? renderOutputGalleryHtml(testResult.images, node)
+          : '<p class="muted" style="font-size:12.5px">运行工作流后，可在此直接预览成图并决定「保留到素材库」、「下载保存」或「丢弃」。</p>'}
       `;
     }
 
@@ -752,6 +773,17 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
     const cy = ((rect.height || 440) * 0.45 - vp.y) / (vp.zoom || 1) - 34 + (Math.random() * 48 - 24);
     const node = createWorkflowNode(type, { x: cx, y: cy });
     wf.nodes.push(node);
+    if (type === 'reference-image') {
+      const targets = wf.nodes.filter(n => n.type === 'image-generate');
+      if (targets.length === 1) {
+        const target = targets[0];
+        node.x = target.x - 290;
+        node.y = target.y;
+        while (wf.nodes.some(n => n !== node && Math.abs(n.x - node.x) < 240 && Math.abs(n.y - node.y) < 128)) node.y += 150;
+        wf.edges.push({ id: 'ref-' + node.id, source: node.id, target: target.id });
+        fitView('add-reference');
+      }
+    }
     selectedNodeId = node.id;
     selectedEdgeId = null;
     renderNodes();
@@ -767,7 +799,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
     const rect = shell.getBoundingClientRect();
     wf.viewport = fitWorkflowViewport(wf.nodes, rect.width || 680, rect.height || 480);
     syncViewportTransform();
-    mutate(reason);
+    if (reason) mutate(reason);
   }
 
   async function runWorkflowNow() {
@@ -1070,9 +1102,16 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       const idx = Number(actionEl.dataset.imgIndex);
       const img = testResult?.images?.[idx];
       if (!img) return;
-      const targetLib = actionEl.dataset.targetLib || 'gallery';
-      await hooks.onKeepImage?.(img, idx, getWf(), targetLib);
-      keptIndices.add(idx);
+      const wf = getWf();
+      const output = wf.nodes.find(n => n.type === 'image-output' && n.id === actionEl.dataset.outputId);
+      if (!output?.data.targetDestination) return hooks.toast?.('请先选择素材包和分类', true);
+      actionEl.disabled = true;
+      try {
+        await hooks.onKeepImage(img, idx, wf, output.data);
+        if (testResult?.images?.[idx] === img) keptIndices.add(idx);
+      } catch (err) {
+        hooks.toast?.(err.message || '图片保存失败', true);
+      }
       renderInspector();
       return;
     }
@@ -1097,6 +1136,16 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
 
   const onChange = async event => {
     const el = event.target;
+    const target = el.dataset.imageTarget;
+    if (target === 'targetPackId' || target === 'targetDestination') {
+      const output = getWf().nodes.find(n => n.type === 'image-output' && n.id === el.dataset.outputId);
+      if (!output) return;
+      output.data[target] = el.value;
+      if (target === 'targetPackId') output.data.targetDestination = '';
+      mutate('node-destination');
+      renderInspector();
+      return;
+    }
     if (el.dataset.wfControl === 'select-workflow') {
       selectedNodeId = null;
       selectedEdgeId = null;
@@ -1118,13 +1167,18 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       if (!node) return;
       if (el.dataset.wfUpload === 'reference-image' && node.type === 'reference-image') {
         try {
-          node.data.imageDataUrl = await fileToDataUrl(file);
-          node.data.imageName = file.name || '参考图';
-          node.data.librarySource = '';
+          const dataUrl = await readReferenceFile(file);
+          const active = getWf();
+          const target = active?.id === wf.id && active.nodes.find(n => n.id === node.id && n.type === 'reference-image');
+          if (!container.isConnected || !target) return;
+          target.data.imageDataUrl = dataUrl;
+          target.data.imageName = file.name || '参考图';
+          target.data.librarySource = '';
           renderNodes();
           renderInspector();
           mutate('ref-image-upload');
         } catch (err) {
+          el.value = '';
           hooks.toast?.(err.message || '参考图读取失败', true);
         }
       } else if (el.dataset.wfUpload === 'external-workflow-json' && node.type === 'image-generate') {
@@ -1204,7 +1258,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       return;
     }
 
-    if (['executionMode', 'mode', 'referenceRole', 'targetLibrary'].includes(prop)) {
+    if (['executionMode', 'mode', 'referenceRole'].includes(prop)) {
       node.data[prop] = el.value;
       updateNodeCardInPlace(node.id);
       renderInspector();
@@ -1319,6 +1373,9 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
       dragState = {
         kind: 'node',
         nodeId,
+        node,
+        nodeEl,
+        edges: workflowDragEdges(wf, shell, nodeId),
         startClientX: event.clientX,
         startClientY: event.clientY,
         origX: node.x,
@@ -1342,31 +1399,32 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
 
   const applyPointerMove = event => {
     if (dragState?.pointerId !== event.pointerId) return;
-    const wf = getWf();
-    const shell = container.querySelector('.rf-canvas-shell');
-    if (!wf || !shell) return;
-    const vp = wf.viewport || { x: 0, y: 0, zoom: 1 };
-
     if (dragState.kind === 'node') {
+      const wf = getWf();
+      if (!wf) return;
+      const vp = wf.viewport;
       const dx = (event.clientX - dragState.startClientX) / vp.zoom;
       const dy = (event.clientY - dragState.startClientY) / vp.zoom;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragState.moved = true;
-      const node = wf.nodes.find(n => n.id === dragState.nodeId);
-      const nodeEl = container.querySelector(`.rf-node[data-node-id="${CSS.escape(dragState.nodeId)}"]`);
-      if (node && nodeEl) {
-        node.x = Math.round(dragState.origX + dx);
-        node.y = Math.round(dragState.origY + dy);
-        nodeEl.style.transform = `translate(${node.x}px, ${node.y}px)`;
-        for (const edge of wf.edges) {
-          if (edge.source !== node.id && edge.target !== node.id) continue;
-          const group = shell.querySelector(`.rf-edge-group[data-edge-id="${CSS.escape(edge.id)}"]`);
-          const source = getHandleLocalPos(edge.source, 'source');
-          const target = getHandleLocalPos(edge.target, 'target');
-          moveWorkflowEdge(group, bezierPath(source.x, source.y, target.x, target.y));
-        }
+      const { node, nodeEl, edges } = dragState;
+      if (!nodeEl.isConnected) return;
+      const x = Math.round(dragState.origX + dx);
+      const y = Math.round(dragState.origY + dy);
+      if (x === node.x && y === node.y) return;
+      node.x = x;
+      node.y = y;
+      nodeEl.style.transform = `translate(${x}px, ${y}px)`;
+      for (const { source, target, group } of edges) {
+        moveWorkflowEdge(group, bezierPath(source.x + WORKFLOW_NODE_WIDTH, source.y + WORKFLOW_NODE_HEIGHT / 2,
+          target.x, target.y + WORKFLOW_NODE_HEIGHT / 2));
       }
       return;
     }
+
+    const wf = getWf();
+    const shell = container.querySelector('.rf-canvas-shell');
+    if (!wf || !shell) return;
+    const vp = wf.viewport;
 
     if (dragState.kind === 'pan') {
       const dx = event.clientX - dragState.startClientX;
@@ -1548,6 +1606,7 @@ export function mountImageWorkflowStudio(container, hooks = {}) {
     },
     destroy() {
       stopTouch();
+      autoFit.disconnect();
       container.removeEventListener('click', onClick);
       container.removeEventListener('submit', onSubmit);
       container.removeEventListener('change', onChange);

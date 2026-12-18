@@ -2,7 +2,7 @@ import { createPromptRenderer } from './prompt-template.js';
 import { historyVisibleTo, readableStageMemory } from './story-memory.js';
 
 export const DEFAULT_DIALOGUE_PRESET_ID = 'default-dialogue';
-const DEFAULT_PRESET_VERSION = 3;
+const DEFAULT_PRESET_VERSION = 4;
 const DEFAULT_SAMPLING = { temperature: 0.85, maxTokens: 1800, topP: null, topK: 0 };
 const PREVIOUS_RULE_CONTENT = {
   main: '你是交互式视觉小说导演。用简体中文叙事。',
@@ -12,6 +12,8 @@ const PREVIOUS_RULE_CONTENT = {
 };
 export const STAGE_OUTPUT_RULE_ID = 'stageOutput';
 export const DIALOGUE_OUTPUT_FORMAT = '{"speaker":"角色姓名或旁白","mood":"情绪","action":"可选动作标签","text":"台词或叙述","scene":"场景名称","chapter":"章节","bg":"可选背景编号或名称","present":["当前在场角色姓名"],"choices":[{"text":"选项","delta":{"信任度":1}}],"delta":{},"witnesses":[],"memory":"仅概括已经发生的事实，最多500字"}';
+const PREVIOUS_STAGE_OUTPUT = `只输出一个合法 JSON 对象，text 为本轮可见台词或叙述。speaker 写发言者的现有姓名，纯叙述写旁白。当前场景与章节保持连续，只有剧情实际改变时才更新。choices 与 delta 分别描述可选动作和此轮已经发生的变化。字段示例：\n${DIALOGUE_OUTPUT_FORMAT.slice(0, -1)}{{stageExtraFields}}}\n{{stageStateRules}}`;
+export const SINGLE_LINE_DIRECTION = '按视觉小说的对话框逐句推进。text 每轮只写一句简短的角色台词或一句旁白，通常不超过四十个汉字。说完一句就停下，后续反应留到玩家下一次推进。';
 
 export function createDefaultDialoguePreset(legacySettings = {}) {
   const style = '用自然的简体中文写出细腻、克制的日式视觉小说节奏。把情绪落在动作、停顿、距离与对环境的反应上。日常段落可以轻松，转折让读者先看到异常或代价。紧张场面缩短句子，留白处允许沉默。避免重复交代刚发生的事或连续使用同一套动作和语气。';
@@ -46,7 +48,7 @@ export function createDefaultDialoguePreset(legacySettings = {}) {
     },
     {
       identifier: 'choices', name: '玩家选项与因果',
-      content: '<% if (!isCharacterChat) { %>在玩家有实际决定空间时提供 2 至 3 个简短选项。用玩家能理解的动作、提问或立场体现区别，例如当面确认、先观察、暂时搁置；同义换写不算分歧。选项只写将要做什么，等玩家选择后才呈现后果。过场或决定已经做出时可以留空。<% } %>'
+      content: '<% if (!isCharacterChat) { %>默认 choices 为空数组。只有改变路线、核心关系或关键事件的抉择才提供两个简短选项，接管时同时标记 decisionPoint=true。用玩家能理解的动作、提问或立场体现区别，例如当面确认、先观察、暂时搁置；同义换写不算分歧。选项只写将要做什么，等玩家选择后才呈现后果。过场或决定已经做出时可以留空。<% } %>'
     },
     {
       identifier: 'sceneDirection', name: '背景、立绘与演出节奏',
@@ -58,7 +60,7 @@ export function createDefaultDialoguePreset(legacySettings = {}) {
     },
     {
       identifier: 'ending', name: '结局条件与收束',
-      content: '<% if (!isCharacterChat) { %>接近结局时，先兑现本路线已建立的承诺或代价，给核心矛盾一个可见结果。普通结局由系统条件判定，正文避免抢先宣称解锁。原作接管的独立路线确实完成高潮和收束时，才填写 independentEnding。结尾以这一线人物的选择与结果为准。<% } %>'
+      content: '<% if (!isCharacterChat) { %>接近结局时，先兑现本路线已建立的承诺或代价，给核心矛盾一个可见结果。普通结局由系统条件判定，正文避免抢先宣称解锁。原作接管的独立路线确实完成高潮和收束时，且已满足事先登记的对应条件，才填写 independentEnding，标题必须完全一致。结尾以这一线人物的选择与结果为准。<% } %>'
     },
     {
       identifier: 'memoryNotes', name: '长期记忆与见证者',
@@ -66,7 +68,7 @@ export function createDefaultDialoguePreset(legacySettings = {}) {
     },
     {
       identifier: STAGE_OUTPUT_RULE_ID, name: '舞台输出约束',
-      content: `只输出一个合法 JSON 对象，text 为本轮可见台词或叙述。speaker 写发言者的现有姓名，纯叙述写旁白。当前场景与章节保持连续，只有剧情实际改变时才更新。choices 与 delta 分别描述可选动作和此轮已经发生的变化。字段示例：\n${DIALOGUE_OUTPUT_FORMAT.slice(0, -1)}{{stageExtraFields}}}\n{{stageStateRules}}`
+      content: `${SINGLE_LINE_DIRECTION}\n${PREVIOUS_STAGE_OUTPUT}`
     },
     { identifier: 'chatHistory', name: '聊天记录', marker: true }
   ];
@@ -83,7 +85,9 @@ function upgradeDefaultDialoguePreset(saved, settings) {
   const previousIds = new Set([...Object.keys(PREVIOUS_RULE_CONTENT).filter(id => id !== 'memoryNotes'), 'chatHistory']);
   const newRules = fresh.prompts.filter(rule => !previousIds.has(rule.identifier)
     && !saved.prompts.some(item => item.identifier === rule.identifier));
-  const prompts = saved.prompts.map(rule => Object.hasOwn(PREVIOUS_RULE_CONTENT, rule.identifier) && rule.content === PREVIOUS_RULE_CONTENT[rule.identifier]
+  const prompts = saved.prompts.map(rule => (rule.identifier === STAGE_OUTPUT_RULE_ID
+    ? rule.content === PREVIOUS_STAGE_OUTPUT
+    : Object.hasOwn(PREVIOUS_RULE_CONTENT, rule.identifier) && rule.content === PREVIOUS_RULE_CONTENT[rule.identifier])
     ? { ...rule, content: catalogue.get(rule.identifier).content }
     : rule);
   const prompt_order = saved.prompt_order.map(profile => {

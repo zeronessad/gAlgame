@@ -1,18 +1,21 @@
+import { readJsonEvents, STREAM_LIMIT, checkStreamSize } from './stream-events.js';
+import { registerModelPicker } from './model-picker.js';
 import { icon as I } from './icons.js';
+import { installCharacterFlows, prepareCharacterFlows, exportCharacterFlows } from './package-workflows.js';
 import { CUSTOM_FONT_FAMILY, PRESET_FONT_FAMILY, FONT_ACCEPT, fontChoices, loadCustomFace, normalizeFontChoice } from './fonts.js';
-import { animateElement, imageReady, motionEnabled, revealContent, revealPage, syncStageBackgroundAspect, updateStageBackground, updateStageCast } from './motion.js';
+import { animateElement, imageReady, motionEnabled, revealContent, revealPage, toggleRail, syncStageBackgroundAspect, updateStageBackground, updateStageCast } from './motion.js';
 import {
   emptyStory, clearStoryStage, removeStageCharacters, defaultTheme, defaultCharacter, defaultWorld, clone, uid,
   LLM_PROTOCOLS, DEFAULT_MCP_SETTINGS, isValidStoryFlagKey, storyFlagLabel,
-  validateCharacter, validateWorld, validateSubWorld, subWorldMatchesMainWorld, normalizeSpriteVariants, resolveCharacterSprite, resolveCharacterModelConfig, resolveEffectiveLlmMode, extractPartialTurn, uniqueLabels,
+  validateCharacter, validateWorld, validateSubWorld, subWorldMatchesMainWorld, resolveCharacterSprite, resolveCharacterModelConfig, resolveEffectiveLlmMode, extractPartialTurn, firstDialogueSentence, uniqueLabels,
   characterIdentityKey as characterItemKey, normalizeUnifiedCard, sanitizeNameColor, resolveSpeakerNameColor,
   buildAiAssistReplyMessages, buildLocalAssistReply,
-  estimateAutoReadMs, buildMessages, buildStoryHistoryEntries, collectSelectableCharacters, resolveCharacterCoverState, turnCharacter, parseTurn, demoTurn, commitTurn, rollback, makeSave, restoreSave, cgPrompt, checkEnding, applyDelta, SCHEMA
+  estimateAutoReadMs, buildMessages, buildStoryHistoryEntries, collectSelectableCharacters, resolveCharacterCoverState, turnCharacter, parseStageTurn, demoTurn, commitTurn, commitTurnWithMemory, rollback, makeSave, restoreSave, cgPrompt, checkEnding, applyDelta, SCHEMA,
+  pushStageCheckpoint
 } from './engine.js';
 import {
-  DEFAULT_TIMELINE_WORKFLOW_ID,
   STORY_NODE_KINDS, TIMELINE_OPERATORS, conditionTargets,
-  createStoryProject, addStoryChildNode, deleteStoryNode, connectStoryNodes, disconnectStoryNodes,
+  createStoryProject, addStoryChildNode, deleteStoryNode, deleteGeneratedNode, connectStoryNodes, disconnectStoryNodes,
   renameStoryEdge,
   createCustomTimelinePreset, applyCustomTimelinePresetToWorkflow, normalizeTimelinePreset,
   buildStoryTreeLayout, resolveProjectCharacters, resolveStoryWorkspaceConfig,
@@ -27,13 +30,15 @@ import {
   renameAssetTreeFolder, deleteAssetTreeFolder, assetPackKeyForGame, removeAssetPacks,
   assetCategoryLabel, renameAssetCategory, assetSelectionGroups
 } from './asset-tree.js';
-import { load, persist, getGameMedia, getGameMediaBatch, putGameMedia, deleteGameMedia, getCustomFont, setCustomFont } from './store.js';
+import { stageGameInstall, reserveLibraryIds } from './game-install.js';
+import { matchesWorkflowTarget } from './card-identity.js';
+import { load, persist as persistWorkspace, persistPlayback, getGameMedia, getGameMediaBatch, putGameMedia, deleteGameMedia, getCustomFont, setCustomFont } from './store.js';
 import { classifyMedia, gameMediaRows, isAudioRole, isImageRole, mediaLabels, mediaReference, mediaType, parseMediaReference, resolveMediaIssue, supportsMediaRole } from './game-media.js';
 import { importStoryFiles } from './story-import.js';
-import { ENGINE_LABELS, jumpReplay, packGameZip, replayNode, startReplay, unpackGameZip } from './story-graph.js';
+import { ENGINE_LABELS, jumpReplay, packGameZip, replayNode, startReplay } from './story-graph.js';
 import {
   applyHijackStageDirection, archiveTimeline, attachGameVariants, buildHijackStageContext, buildScriptHistory,
-  canRollbackScript, collectProtagonistAliases, convergeBranchToCanon, deriveGameLore, forkGameTimeline,
+  canRollbackScript, convergeBranchToCanon, deriveGameLore, forkGameTimeline, resolveForkCursor,
   isProtagonistSpeaker, openGameTimeline, replaceProtagonistNamesInText, replayStep, resolveProtagonistSpeaker,
   restoreWorkspaceSnapshot, rollbackScriptTo, showReplay, validateGameLore
 } from './game-session.js';
@@ -41,7 +46,7 @@ import { mountStoryTimelineCanvas } from './story-timeline-canvas.js';
 import {
   parseCharacterImport, parseTavernCharacterPng, exportTavernCharacterV2, exportTavernCharacterV3,
   embedTavernCharacterIntoPng, parseWorldImport, exportTavernWorldInfo,
-  parsePersonaImport, exportTavernPersonasBackup, normalizeRegexScript
+  parsePersonaImport, exportSinglePersona, exportTavernPersonasBackup, normalizeRegexScript
 } from './tavern.js';
 import {
   DEFAULT_RENDER_SETTINGS, processTurnForDisplay,
@@ -49,10 +54,10 @@ import {
 } from './renderer.js';
 import {
   packPluginZip,
-  collectActivePluginCapabilities, summarizePluginCapabilities, validatePluginManifest
+  collectActivePluginCapabilities, summarizePluginCapabilities, validatePluginManifest, pluginInstallNotices
 } from './plugins.js';
 import { BGM_OFF, DEFAULT_AUDIO_SETTINGS, createAudioEngine } from './audio.js';
-import { describeStageMemories, historyVisibleTo, memoryTimelineId, readableStageMemory, scopeLegacyStageMemory, stageMemoryRecord } from './story-memory.js';
+import { describeStageMemories, historyVisibleTo, memoryTimelineId, readableStageMemory, scopeLegacyStageMemory } from './story-memory.js';
 import { activeStageSnapshot, activeStageTimeline, addSave, detectPlotTurningPoint, isAutomaticSave, rebindSavePackage, resolveSavePackage, saveKind, savedPackageKey, scrubSavedModelKeys, stageTimelineSource } from './story-save.js';
 import {
   DEFAULT_IMAGE_WORKFLOW_ID,
@@ -68,7 +73,7 @@ import {
   summarizeWorkflow,
   syncLegacyImageFromDefaultWorkflow
 } from './image-workflow.js';
-import { mountImageWorkflowStudio } from './image-workflow-canvas.js';
+import { mountImageWorkflowStudio, readReferenceFile } from './image-workflow-canvas.js';
 import {
   activeDialoguePreset, createDefaultDialoguePreset, DEFAULT_DIALOGUE_PRESET_ID, STAGE_OUTPUT_RULE_ID,
   defaultMemory, dialogueSamplingValues, dialogueSceneRules, dialogueTemplateContext, memoryPositions, parseDialoguePreset,
@@ -92,7 +97,6 @@ import {
 } from './tts-workflow.js';
 import { mountTtsWorkflowStudio } from './tts-workflow-canvas.js';
 import {
-  WorkflowConflictError,
   buildWorkflowErrorLogZip,
   renderBadgeColorPickerHtml,
   renderWorkflowEdgeNameForm,
@@ -100,6 +104,9 @@ import {
   saveBlobWithLocationPicker
 } from './workflow-diagnostics.js';
 
+registerModelPicker(api);
+const pendingInsertions = new WeakMap();
+let configWarning = '';
 let S = await load();
 let customFont = await getCustomFont().catch(() => null);
 let customFace;
@@ -180,8 +187,8 @@ if (S.world?.name?.trim()) {
   }
 }
 
-function activePlayerInfo() {
-  const raw = S.userCards?.find(u => u.id === S.activeUserCardId) || S.userCards?.[0];
+function activePlayerInfo(state = S) {
+  const raw = state.userCards?.find(u => u.id === state.activeUserCardId) || state.userCards?.[0];
   if (raw) {
     const card = normalizeUnifiedCard(raw);
     return {
@@ -299,7 +306,7 @@ async function syncMcpBridgeConfig() {
 
 async function resolveTurnLlm(actor = null, { refreshStatus = false } = {}) {
   const mcpEnabled = isMcpManagerEnabled();
-  if (mcpEnabled && refreshStatus) await refreshMcpBridgeStatus(true);
+  if (mcpEnabled && refreshStatus && !['off','always'].includes(S.settings.mcp?.takeoverMode)) await refreshMcpBridgeStatus(true);
   return resolveEffectiveLlmMode(actor, S.settings, {
     mcpPluginEnabled: mcpEnabled,
     mcpAgentConnected: isMcpAgentConnected()
@@ -420,7 +427,9 @@ const field = (label, name, value, opts = {}) => {
   const inputHtml = opts.textarea
     ? `<textarea name="${name}" rows="${opts.rows || 3}" ${opts.required ? 'required' : ''} ${opts.maxlength ? `maxlength="${opts.maxlength}"` : ''} ${opts.placeholder ? `placeholder="${E(opts.placeholder)}"` : ''}>${E(value)}</textarea>`
     : `<input name="${name}" type="${opts.type || 'text'}" value="${E(value)}" ${opts.required ? 'required' : ''} ${opts.min != null ? `min="${opts.min}"` : ''} ${opts.max != null ? `max="${opts.max}"` : ''} ${opts.step ? `step="${opts.step}"` : ''} ${opts.maxlength ? `maxlength="${opts.maxlength}"` : ''} ${opts.placeholder ? `placeholder="${E(opts.placeholder)}"` : ''} autocomplete="off" />`;
-  return `<label class="field ${opts.full ? 'full' : ''}"><span>${label}</span>${isPwd ? `<div class="password-wrap">${inputHtml}<button type="button" class="password-toggle" data-action="toggle-secret" aria-label="显示或隐藏密钥">${I('eye')}</button></div>` : inputHtml}${opts.hint ? `<small>${opts.hint}</small>` : ''}</label>`;
+  const control = ['model','memoryModel','llmOverrideModel'].includes(name)
+    ? `<model-picker>${inputHtml}</model-picker>` : inputHtml;
+  return `<label class="field ${opts.full ? 'full' : ''}"><span>${label}</span>${isPwd ? `<div class="password-wrap">${inputHtml}<button type="button" class="password-toggle" data-action="toggle-secret" aria-label="显示或隐藏密钥">${I('eye')}</button></div>` : control}${opts.hint ? `<small>${opts.hint}</small>` : ''}</label>`;
 };
 
 const select = (label, name, value, options) =>
@@ -461,42 +470,83 @@ const empty = (title, desc, icon = 'folder') =>
 
 function toast(message, error = false) {
   const el = document.querySelector('#toast');
+  if (!error && configWarning) {
+    message = message + '。' + configWarning;
+    error = true;
+  }
   el.textContent = message;
   el.className = `visible ${error ? 'error' : ''}`;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.className = ''; }, error ? 6200 : 3400);
 }
 
-async function save() {
+// An in-flight insertion is only a preview. A resize, pagehide or incidental
+// settings save must not replace the last playable scene with an empty fork.
+async function persist(state, options) {
+  const previous = pendingInsertions.get(state.story);
+  const { configError } = await persistWorkspace(previous ? { ...state, story: previous } : state, options);
+  const warning = configError ? '连接配置未同步。' + configError.message : '';
+  if (warning && warning !== configWarning) toast('工作区已保存。' + warning, true);
+  configWarning = warning;
+  return !configError;
+}
+
+async function save({ requireConfig = false } = {}) {
   clearPendingStageSave();
   try {
     await saveWrite;
     if (!activeStageTimeline(S)) delete S.stageTimeline;
     if (!activeStageSnapshot(S)) delete S.stageSnapshot;
     archiveTimeline(S, S.games);
-    await persist(S);
-    return true;
+    const synced = await persist(S);
+    if (requireConfig && !synced) toast(configWarning, true);
+    return synced || !requireConfig;
   } catch (error) {
-    toast(error?.code === 'WORKSPACE_CONFLICT' ? error.message : '本地存储写入失败，可能空间不足，请导出存档备份。', true);
+    toast(['WORKSPACE_CONFLICT','CONFIG_WRITE'].includes(error?.code) ? error.message : '本地存储写入失败，可能空间不足，请导出存档备份。', true);
     return false;
   }
 }
 
 let stageSaveTimer;
+let stageSaveIdle;
 let stageSaveStarted = 0;
 function clearPendingStageSave() {
   clearTimeout(stageSaveTimer);
   stageSaveTimer = undefined;
+  if (stageSaveIdle !== undefined) cancelIdleCallback(stageSaveIdle);
+  stageSaveIdle = undefined;
   stageSaveStarted = 0;
 }
 
-function savePlaybackProgress() {
+async function savePlaybackProgress({ scriptLine = false } = {}) {
+  if (scriptLine && stageSaveTimer === undefined) {
+    try {
+      const { configError, playbackOnly } = await persistPlayback(S);
+      if (!playbackOnly) {
+        configWarning = configError ? '连接配置未同步。' + configError.message : '';
+        if (configWarning) toast(configWarning, true);
+      }
+      return true;
+    } catch (error) {
+      toast(error?.code === 'WORKSPACE_CONFLICT' ? error.message : '本地进度写入失败，请检查可用空间后再保存。', true);
+      return false;
+    }
+  }
   if (!runningOnAndroid || document.hidden) return saveAfterStagePaint();
   const now = performance.now();
   stageSaveStarted ||= now;
   clearTimeout(stageSaveTimer);
+  if (stageSaveIdle !== undefined) cancelIdleCallback(stageSaveIdle);
+  stageSaveIdle = undefined;
   // Keep the full workspace write out of short bursts of dialogue advances.
-  stageSaveTimer = setTimeout(save, Math.min(850, Math.max(0, stageSaveStarted + 5000 - now)));
+  stageSaveTimer = setTimeout(() => {
+    const timeout = Math.min(350, Math.floor(stageSaveStarted + 5000 - performance.now()));
+    if (timeout > 0 && typeof requestIdleCallback === 'function' && !document.hidden) {
+      stageSaveIdle = requestIdleCallback(save, { timeout });
+    } else {
+      void save();
+    }
+  }, Math.min(850, Math.max(0, stageSaveStarted + 5000 - now)));
 }
 
 async function saveAfterStagePaint() {
@@ -514,16 +564,23 @@ async function saveAfterStagePaint() {
 
 let nativeThemeKey;
 let appliedThemeKey;
+function normalizedRadius(value) {
+  return value != null && value !== '' && Number.isFinite(Number(value))
+    ? Math.max(0, Math.min(36, Number(value))) : defaultTheme.radius;
+}
+
 function applyTheme() {
   const t = S.theme;
   const style = document.documentElement.style;
+  t.radius = normalizedRadius(t.radius);
   const fileFamily = t.fontFamily === 'loli' ? PRESET_FONT_FAMILY : t.fontFamily === 'custom' && customFace ? CUSTOM_FONT_FAMILY : '';
-  const fontStack = fileFamily ? `"${fileFamily}", var(--font-ui-default)` : '';
+  const fontStack = fileFamily ? `"${fileFamily}", var(--font-ui-default)`
+    : t.fontFamily === 'sans' ? 'var(--font-ui-default)' : 'var(--font-serif)';
   const nextThemeKey = JSON.stringify([t.accent, t.ground, t.surface, t.ink, t.dialogue, t.dialogueInk,
     t.opacity, t.radius, t.fontSize, t.fontFamily, t.fontScope, fileFamily, Boolean(t.dark)]);
   if (nextThemeKey === appliedThemeKey) return;
   appliedThemeKey = nextThemeKey;
-  if (fontStack && t.fontScope === 'all') style.setProperty('--font-sans', fontStack);
+  if (t.fontScope === 'all') style.setProperty('--font-sans', fontStack);
   else style.removeProperty('--font-sans');
   Object.entries({
     '--accent': t.accent,
@@ -535,7 +592,7 @@ function applyTheme() {
     '--dialogue-opacity': t.opacity / 100,
     '--dialogue-radius': `${t.radius}px`,
     '--dialogue-size': `${t.fontSize}px`,
-    '--dialogue-font': fontStack || (t.fontFamily === 'sans' ? 'var(--font-ui-default)' : 'var(--font-serif)')
+    '--dialogue-font': fontStack
   }).forEach(([k, v]) => style.setProperty(k, v));
 
   document.documentElement.dataset.theme = t.dark ? 'dark' : 'light';
@@ -561,7 +618,7 @@ const navs = [
 const basePresets = [
   { ...defaultTheme },
   { ...defaultTheme, name: '星夜深空', accent: '#4d9eff', ground: '#0c0d10', surface: '#121317', ink: '#f2f4f8', dialogue: '#16181f', dialogueInk: '#f2f4f8', dark: true },
-  { ...defaultTheme, name: '樱落手记', accent: '#b8336a', ground: '#fbf9fa', surface: '#ffffff', ink: '#29272d', dialogue: '#ffffff', dialogueInk: '#38313b', radius: 16, dark: false },
+  { ...defaultTheme, name: '樱落手记', accent: '#b8336a', ground: '#fbf9fa', surface: '#ffffff', ink: '#29272d', dialogue: '#ffffff', dialogueInk: '#38313b', dark: false },
   { ...defaultTheme, name: '海盐来信', accent: '#287d8a', ground: '#f5f9fa', surface: '#ffffff', ink: '#172a30', dialogue: '#f6fcfd', dialogueInk: '#172a30', dark: false },
   { ...defaultTheme, name: '琥珀余晖', accent: '#a56b2a', ground: '#faf8f4', surface: '#ffffff', ink: '#2b2118', dialogue: '#fffaf0', dialogueInk: '#3e2d1d', dark: false }
 ];
@@ -694,14 +751,13 @@ function sidebarHtml() {
 }
 
 function topbarHtml(mcpTakeover) {
-  const name = [...navs, ['personas', '用户卡'], ['connections', '模型与连接'], ['theme', '外观与主题']].find(n => n[0] === view)?.[1] || '故事舞台';
   const isLive = mcpTakeover || S.settings.mode === 'live';
   const badgeText = mcpTakeover ? 'MCP 接手' : (isLive ? 'AI 实时' : 'Demo');
   return `
     <div class="topbar-left">
       ${iconButton('menu', '展开或收起菜单', 'menu', '', 'mobile-menu-btn')}
       <div class="breadcrumb">
-        <span class="breadcrumb-current">${name}</span>
+        <span class="breadcrumb-current"></span>
       </div>
     </div>
     <div class="topbar-right">
@@ -767,14 +823,13 @@ function themeEditor(compact = false) {
               `<option value="${value}" ${S.theme.fontFamily === value ? 'selected' : ''}>${E(label)}</option>`).join('')}
           </select>
         </label>
-        ${['custom', 'loli'].includes(S.theme.fontFamily) ? `
           <label class="field">
             <span>应用范围</span>
             <select data-font-setting="scope">
               <option value="all" ${S.theme.fontScope === 'all' ? 'selected' : ''}>界面与台词</option>
               <option value="dialogue" ${S.theme.fontScope === 'dialogue' ? 'selected' : ''}>仅台词</option>
             </select>
-          </label>` : ''}
+          </label>
         <div class="inline-actions">
           ${button('import-font', customFont ? '替换自定义字体' : '导入字体', 'upload', 'quiet compact')}
           ${customFont ? button('remove-font', '移除自定义字体', 'trash', 'text-btn') : ''}
@@ -794,7 +849,7 @@ function railSceneData() {
   const aud = S.settings.audio || DEFAULT_AUDIO_SETTINGS;
   const game = sourceGame();
   const stage = S.story.sourceStage;
-  const gameBgms = game ? rowsForGame(game).filter(r => r.roles.includes('bgm')) : [];
+  const gameBgms = game ? bgmRowsForGame(game) : [];
   const activeStageBgmName = stage?.bgm ? (game?.manifest?.assets?.[stage.bgm] || stage.bgm).split('/').at(-1) : '';
   const selectedBgmId = aud.bgmId || (stage ? '' : BGM_OFF);
   const extraBgm = parseMediaReference(selectedBgmId)
@@ -1273,7 +1328,7 @@ function updateInspectorInPlace(inspector, { revealTabSwitch = false } = {}) {
 function dialogueBoxContent(ending, rendered = null) {
   const st = S.story;
   const display = rendered || currentRenderedTurn();
-  const canInsertDialogue = st.mode === 'timeline' ? st.timelineNodeKind === 'player-free' : st.mode !== 'chat';
+  const canInsertDialogue = st.mode !== 'chat';
   const spColor = resolveSpeakerNameColor(S, st.line.speaker, { isPlayer: Boolean(st.line.isPlayer), game: sourceGame() });
   return `
     <div class="speaker-row">
@@ -1297,7 +1352,7 @@ function dialogueBoxContent(ending, rendered = null) {
       <div class="dialogue-side-actions">
         ${canInsertDialogue ? `
           <button type="button" class="dialogue-insert-btn ${stageReplyOpen ? 'is-active' : ''}" data-action="toggle-stage-reply" title="以主角身份在此插入自由对话，AI 将自动承接并发展分支或转回原作" ${busy || ending ? 'disabled' : ''}>
-            ${I('plus')}<span>${st.mode === 'timeline' ? '主角发言' : '在此插入对话'}</span>
+            ${I('plus')}<span>在此插入对话</span>
           </button>
         ` : ''}
         <button type="button" class="next-line" data-action="continue" aria-label="继续剧情" title="点击继续（Space / →）" ${busy || ending || (['script', 'timeline'].includes(st.mode) && (st.choices.length || st.scriptFinished)) ? 'disabled' : ''}>
@@ -1347,7 +1402,7 @@ function autoStatusText() {
     if (autoModeState === 'tts-buffer') return `自动演出中 · 语音已结束，${remSec} 秒后推进`;
     return `自动演出中 · ${remSec} 秒后推进（按 ${autoCharCount} 字计算）`;
   }
-  return '点击对话框或按 1–4 数字键选择回应';
+  return runningOnAndroid ? (S.story.choices?.length ? '点选回应' : '轻触对话框继续') : '点击对话框或按 1–4 数字键选择回应';
 }
 
 function updateAutoFootnoteText() {
@@ -1360,7 +1415,7 @@ function playFootnoteHtml() {
     <span class="play-footnote-status">${E(autoStatusText())}</span>
     ${busy
       ? button('cancel', '取消生成', 'close', 'text-btn')
-      : S.story.mode === 'script' ? '<span class="play-footnote-hint">Space 继续 · 数字键选择</span>' : '<span class="play-footnote-hint">Enter 发送 · Space 继续</span>'}
+      : runningOnAndroid ? '' : S.story.mode === 'script' ? '<span class="play-footnote-hint">Space 继续 · 数字键选择</span>' : '<span class="play-footnote-hint">Enter 发送 · Space 继续</span>'}
   `;
 }
 
@@ -1488,11 +1543,11 @@ function playView() {
             ${button('cg', '生成 CG', 'image', 'cg-button', busy ? 'disabled' : '')}
           </div>
         </div>
-        ${['script', 'timeline'].includes(st.mode) ? '' : `<form id="composer" class="composer">
+        <form id="composer" class="composer" ${['script', 'timeline'].includes(st.mode) ? 'hidden' : ''}>
           <input name="message" aria-label="你的回应或行动" placeholder="${S.characters.length > 1 && st.mode !== 'chat' ? '写下回应，或用 @角色名 指定发言人…' : '写下你的回应，或按 Enter 继续…'}" maxlength="3000" ${busy || ending ? 'disabled' : ''} />
           <button type="button" class="composer-assist-btn" data-action="ai-assist-reply" data-target="composer" title="读取上下文剧情与当前用户卡，由 AI 帮写回复" ${busy || ending ? 'disabled' : ''}>${I('sparkles')}<span>AI 帮回</span></button>
           <button type="submit" aria-label="发送回应" ${busy || ending ? 'disabled' : ''}>${I(busy ? 'clock' : 'send')}</button>
-        </form>`}
+        </form>
         <div class="play-footnote">${playFootnoteHtml()}</div>
       </div>
       <aside class="inspector" data-rail-tab="${rail === 'render' ? 'render' : 'scene'}">${inspectorHtml()}</aside>
@@ -1555,6 +1610,7 @@ function timelineSummaryText(wf, treeSrc) {
 
 function storyTimelineJumpButtonHtml(info) {
   const { obj, treeSrc, selectedNode } = info;
+  if (selectedNode?.isHistoryTurn) return '';
   if (selectedNode?.isFork || selectedNode?.isForkEnding) {
     return button('game-switch', '继续此分支对话', 'play', 'primary compact', `data-id="${E(selectedNode.timelineId)}" data-game-id="${E(obj.id)}"`);
   }
@@ -1617,6 +1673,14 @@ function storyTimelineInspectorHtml(info) {
     `;
   }
 
+  if (selectedNode.isHistoryTurn) {
+    return `<div class="rf-inspector-head"><h3>${E(selectedNode.title)}</h3>
+      <div class="inline-actions">
+        ${iconButton('story-delete-node', '删除剧情记录节点', 'trash', `data-node-id="${E(selectedNode.id)}"`, 'danger')}
+        <button type="button" class="btn quiet compact" data-action="story-tl-clear-selection">完成</button>
+      </div></div>
+      <p><strong>${E(selectedNode.speaker)}</strong></p><p>${E(selectedNode.text)}</p>`;
+  }
   if (selectedNode.isForkEnding) {
     return `
       <div class="rf-inspector-head">
@@ -1625,6 +1689,7 @@ function storyTimelineInspectorHtml(info) {
           <small>独立分支结局 · ${E(selectedNode.speaker || '旁白')}</small>
         </div>
         <div class="inline-actions" style="margin-top:0">
+          ${iconButton('story-delete-node', '删除结局节点', 'trash', `data-node-id="${E(selectedNode.id)}"`, 'danger')}
           ${button('game-switch', '回到分支', 'play', 'primary compact', `data-id="${E(selectedNode.timelineId)}" data-game-id="${E(obj.id)}"`)}
           <button type="button" class="btn quiet compact" data-action="story-tl-clear-selection">完成</button>
         </div>
@@ -1780,7 +1845,8 @@ function resolveCurrentTimelineData() {
   const obj = liveObj;
   const options = { kind: target.kind, playerName: S.story.player?.name || '' };
   const activeWf = getActiveTimelineWorkflow(obj, options);
-  const treeSrc = resolveTimelineRenderTree(obj, activeWf, options);
+  const ownStage = isCustom ? S.story.storyProjectId === obj.id : S.story.gameId === obj.id;
+  const treeSrc = resolveTimelineRenderTree(obj, activeWf, { ...options, story: ownStage ? S.story : null });
   const layout = buildStoryTreeLayout(treeSrc.nodes, treeSrc.entryNodeId);
   const activeNodeId = isCustom
       ? (S.story.storyProjectId === obj.id ? (S.story.authoredNodeId || obj.currentNodeId) : obj.currentNodeId)
@@ -1867,10 +1933,62 @@ async function disconnectTimelineEdge(edgeId) {
   if (saved) toast('已断开节点连线');
 }
 
+function deleteGameBranch(g, tlId) {
+  if (!g || !tlId) return;
+  const targetTl = (g.timelines || []).find(t => t.id === tlId);
+  if (!targetTl) return;
+  return confirmAction({
+    title: '删除分支线',
+    message: `确定删除 AI 分支「${targetTl.name}」吗？`,
+    confirmLabel: '确认删除',
+    onConfirm: async () => {
+      g.timelines = (g.timelines || []).filter(t => t.id !== tlId);
+      if (S.story.gameId === g.id && S.story.timelineId === tlId) {
+        openGameTimeline(S, g, '');
+        await refreshGameMedia();
+      }
+      await save();
+      if (editingStoryTarget?.kind === 'game' && editingStoryTarget.id === g.id && editingStoryTarget.selectedNodeId === `fork:${tlId}`) {
+        editingStoryTarget.selectedNodeId = '';
+      }
+      render();
+      toast(`已删除分支「${targetTl.name}」`);
+    }
+  });
+}
+
 async function deleteTimelineNode(nodeId) {
   if (busy) return;
   const info = resolveCurrentTimelineData();
-  if (!info || !deleteStoryNode(info.activeWf, nodeId)) return;
+  if (!info) return;
+  const node = info.treeSrc.nodes.find(n => n.id === nodeId);
+  if (node?.isHistoryTurn || node?.isForkEnding) {
+    const { obj, isCustom } = info;
+    const ownStage = isCustom ? S.story.storyProjectId === obj.id : S.story.gameId === obj.id;
+    const branchId = node.historyBranchId || node.timelineId;
+    const session = branchId
+      ? (ownStage && S.story.timelineId === branchId && S.story.mode === 'hijack'
+        ? S.story : obj.timelines?.find(t => t.id === branchId)?.story)
+      : (ownStage ? S.story : obj.snapshot?.story);
+    return confirmAction({
+      title: node.isForkEnding ? '删除结局节点' : '删除剧情记录节点',
+      message: node.isForkEnding ? '分支将恢复为未完结状态，保留结局条件和已解锁记录。'
+        : '从时间轴删除这一轮节点并自动接续前后节点。保留对话和舞台记忆。',
+      confirmLabel: '确认删除',
+      onConfirm: async () => {
+        if (!deleteGeneratedNode(session, node)) return toast('节点已变化，请重新选择', true);
+        preserveTimelineLayout(info);
+        if (info.activeWf.timelineLayout?.positions) delete info.activeWf.timelineLayout.positions[nodeId];
+        editingStoryTarget.selectedNodeId = '';
+        editingStoryTarget.selectedEdge = null;
+        const saved = await save();
+        render();
+        if (saved) toast('节点已删除');
+      }
+    });
+  }
+  if (node?.isFork) return deleteGameBranch(info.obj, node.timelineId);
+  if (!deleteStoryNode(info.activeWf, nodeId)) return;
   preserveTimelineLayout(info);
   if (info.activeWf.timelineLayout?.positions) delete info.activeWf.timelineLayout.positions[nodeId];
   if (info.isCustom) syncActiveTimelineToStoryProject(info.obj, info.activeWf);
@@ -2690,13 +2808,14 @@ async function sendDirectChatMessage(inputText) {
     } else {
       const variables = {};
       const messages = await buildLiveDialogueMessages(fakeState, text, null, variables, signal);
-      const options = samplingOptions(S.settings);
+      const options = { ...samplingOptions(S.settings), stageJson: true };
       const response = await api('chat', { config: llmCfg.config, messages, options, useExternalMcp: hasMcpManagerPlugin() }, signal);
       signal.throwIfAborted();
-      reply = parseTurn(response.text);
+      reply = parseStageTurn(response.text, c.name);
       c.directChat.promptVariables = variables.chat;
       S.settings.promptVariables = variables.global;
     }
+    reply.text = firstDialogueSentence(reply.text);
     c.directChat.messages.push({
       role: 'assistant',
       text: reply.text || '…',
@@ -3446,10 +3565,28 @@ function openGameMediaCollection(game) {
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
 
+const musicByRows = new WeakMap();
+const libraryByGame = new WeakMap();
+function bgmRowsForGame(game) {
+  const rows = rowsForGame(game);
+  if (!musicByRows.has(rows)) musicByRows.set(rows, rows.filter(r => r.roles.includes('bgm')));
+  return musicByRows.get(rows);
+}
+
+function gameLibrary(game) {
+  const rows = rowsForGame(game);
+  let cached = libraryByGame.get(game);
+  if (cached?.rows !== rows) {
+    const entries = rows.map(row => ({ ...row, game, ref: mediaReference(game.id, row.path) }));
+    cached = { rows, entries, byPath: new Map(entries.map(item => [item.path, item])) };
+    libraryByGame.set(game, cached);
+  }
+  return cached;
+}
+
 function libraryRows() {
-  return Object.values(S.games || {}).flatMap(game => rowsForGame(game).map(row => ({
-    ...row, game, ref: mediaReference(game.id, row.path)
-  })));
+  const lists = Object.values(S.games || {}).filter(g => !g.mediaRemoved).map(game => gameLibrary(game).entries);
+  return lists.length === 1 ? lists[0] : lists.flat();
 }
 
 async function deleteMediaPacks(packIds) {
@@ -3492,17 +3629,16 @@ async function deleteMediaPacks(packIds) {
 }
 
 function characterMediaRef(character, value) {
-  if (parseMediaReference(value)) return value;
-  const game = S.games?.[character?.gameMediaId];
-  return value && game && Object.hasOwn(game.manifest.assets, value) ? mediaReference(game.id, game.manifest.assets[value]) : value;
+  if (!value || parseMediaReference(value) || !character?.gameMediaId) return value;
+  const game = S.games?.[character.gameMediaId];
+  return game ? resolveGameAssetRef(game, value) || value : value;
 }
 
 function libraryAsset(value) {
   const ref = parseMediaReference(value);
   const game = ref && S.games?.[ref.gameId];
   if (!game) return null;
-  const row = rowsForGame(game).find(item => item.path === ref.path);
-  return row && { ...row, game, ref: value };
+  return gameLibrary(game).byPath.get(ref.path);
 }
 
 async function loadLibraryUrl(ref) {
@@ -3738,33 +3874,38 @@ function gameBindingReview(game, id) {
   `, true);
 }
 
+const registeredMediaPaths = new WeakMap();
 function resolveGameAssetRef(game, value) {
   if (!value || typeof value !== 'string') return '';
-  if (safeImage(value) || parseMediaReference(value)) return value;
-  const assets = game?.manifest?.assets || {};
-  if (Object.hasOwn(assets, value)) return mediaReference(game.id, assets[value]);
-  if (Object.values(assets).includes(value)) return mediaReference(game.id, value);
-  return '';
+  const ref = parseMediaReference(value);
+  if (!ref && safeImage(value)) return value;
+  const assets = game?.manifest?.assets;
+  if (!assets) return '';
+  if (!ref && Object.hasOwn(assets, value)) return mediaReference(game.id, assets[value]);
+  if (!registeredMediaPaths.has(assets)) registeredMediaPaths.set(assets, new Set(Object.values(assets)));
+  const path = ref?.path || value;
+  return registeredMediaPaths.get(assets).has(path) ? mediaReference(game.id, path) : '';
 }
 
-function syncGameLibraryCards(game, { register = false } = {}) {
+function syncGameLibraryCards(game, { register = false, state = S } = {}) {
   const rows = rowsForGame(game);
   for (const card of game.lore.characters) {
-    const index = S.characterLibrary.findIndex(c => c.id === card.id && (
-      c.gameMediaId === game.id || (!c.gameMediaId && c.group === game.manifest.title)
+    const index = state.characterLibrary.findIndex(c => c.id === card.id && (
+      c.gameMediaId === game.id || (!register && !c.gameMediaId && c.group === game.manifest.title)
     ));
     if (index >= 0) {
       const merged = {
-        ...S.characterLibrary[index],
-        ...(card.cover && !S.characterLibrary[index].cover ? { cover: card.cover } : {}),
-        ...(card.unitIds?.length && !S.characterLibrary[index].unitIds?.length ? { unitIds: clone(card.unitIds) } : {})
+        ...state.characterLibrary[index],
+        ...(card.cover && !state.characterLibrary[index].cover ? { cover: card.cover } : {}),
+        ...(card.unitIds?.length && !state.characterLibrary[index].unitIds?.length ? { unitIds: clone(card.unitIds) } : {})
       };
-      S.characterLibrary[index] = attachGameVariants(game, [merged], rows)[0];
-    } else if (register) S.characterLibrary.push({ ...clone(card), group: game.manifest.title });
+      state.characterLibrary[index] = attachGameVariants(game, [merged], rows)[0];
+    } else if (register) state.characterLibrary.push({ ...clone(card), group: game.manifest.title });
   }
 }
 
-function configureWorkspaceFromGame(game) {
+function configureWorkspaceFromGame(game, state) {
+  const localPlayerId = reserveLibraryIds(state, game);
   const activate = !game.manifest.assetOnly;
   const manifestUpdates = {};
   const resolvedGameCover = resolveGameAssetRef(game, game.manifest.cover);
@@ -3775,7 +3916,7 @@ function configureWorkspaceFromGame(game) {
   for (const card of game.lore?.characters || []) {
     if (card?.cover) card.cover = resolveGameAssetRef(game, card.cover) || card.cover;
   }
-  syncGameLibraryCards(game, { register: true });
+  syncGameLibraryCards(game, { register: true, state });
   if (game.lore?.world) {
     const resolvedWorldCover = resolveGameAssetRef(game, game.lore.world.cover || '');
     const factions = Array.isArray(game.lore.world.factions) ? clone(game.lore.world.factions) : [];
@@ -3789,33 +3930,23 @@ function configureWorkspaceFromGame(game) {
     game.lore.world.id = worldCopy.id;
     if (resolvedWorldCover) game.lore.world.cover = resolvedWorldCover;
     game.lore.world.factions = clone(factions);
-    const wIdx = S.worldLibrary.findIndex(w => (w.id && w.id === worldCopy.id) || w.name === worldCopy.name);
-    if (wIdx >= 0) S.worldLibrary[wIdx] = clone(worldCopy);
-    else S.worldLibrary.unshift(clone(worldCopy));
-    if (activate) S.worldUnits = clone(worldCopy.factions);
+    state.worldLibrary.unshift(clone(worldCopy));
+    if (activate) state.worldUnits = clone(worldCopy.factions);
   }
   if (Array.isArray(game.lore?.subworlds) && game.lore.subworlds.length) {
-    const worldId = game.lore?.world?.id || '';
-    const worldName = game.lore?.world?.name || game.manifest.title;
-    for (const sw of game.lore.subworlds) {
-      const normalizedSw = { ...clone(sw), parentWorldId: sw.parentWorldId || worldId, parentWorldName: sw.parentWorldName || worldName };
-      const swIdx = S.subWorlds.findIndex(item => item.id === normalizedSw.id || (item.name === normalizedSw.name && item.parentWorldName === normalizedSw.parentWorldName));
-      if (swIdx >= 0) S.subWorlds[swIdx] = normalizedSw;
-      else S.subWorlds.push(normalizedSw);
-    }
+    state.subWorlds.push(...clone(game.lore.subworlds));
   }
   const protagonist = game.lore?.protagonist;
   if (protagonist?.name) {
-    S.userCards ||= [];
-    const cardId = protagonist.id || `protagonist-${game.id}`;
+    state.userCards ||= [];
     const card = normalizeUnifiedCard({
       ...protagonist,
-      id: cardId,
+      id: localPlayerId,
+      packageRoleId: protagonist.id,
       name: protagonist.name,
       subtitle: protagonist.subtitle || protagonist.bio || `${game.manifest.title} 原主人公`,
       description: protagonist.description || protagonist.identity || '',
       portrait: resolveGameAssetRef(game, protagonist.portrait || protagonist.avatar)
-        || safeImage(characterMediaRef({ gameMediaId: game.id }, protagonist.portrait || protagonist.avatar))
         || '',
       cover: resolveGameAssetRef(game, protagonist.cover) || '',
       reference: resolveGameAssetRef(game, protagonist.reference) || '',
@@ -3823,16 +3954,38 @@ function configureWorkspaceFromGame(game) {
       actions: (protagonist.actions || []).map(item => ({ ...item, image: resolveGameAssetRef(game, item.image) || item.image })),
       gameMediaId: game.id
     });
-    const pIdx = S.userCards.findIndex(u => u.id === card.id || u.name === card.name);
-    if (pIdx >= 0) S.userCards[pIdx] = { ...S.userCards[pIdx], ...card };
-    else S.userCards.unshift(card);
-    if (activate && (!S.activeUserCardId || !S.userCards.some(u => u.id === S.activeUserCardId))) {
-      S.activeUserCardId = card.id;
+    state.userCards.unshift(card);
+    if (activate && (!state.activeUserCardId || !state.userCards.some(u => u.id === state.activeUserCardId))) {
+      state.activeUserCardId = card.id;
     }
-    if (activate) S.story.player = activePlayerInfo();
+    if (activate) state.story.player = activePlayerInfo(state);
   }
-  if (!game.manifest?.assetOnly && S.settings.audio?.bgmId && parseMediaReference(S.settings.audio.bgmId)) {
-    S.settings.audio = { ...DEFAULT_AUDIO_SETTINGS, ...(S.settings.audio || {}), bgmId: '' };
+  if (!game.manifest?.assetOnly && state.settings.audio?.bgmId && parseMediaReference(state.settings.audio.bgmId)) {
+    state.settings.audio = { ...DEFAULT_AUDIO_SETTINGS, ...(state.settings.audio || {}), bgmId: '' };
+  }
+}
+
+async function commitGameInstall(item, media, { update = false, includeFlows = true } = {}) {
+  if (busy) throw new Error('请先停止生成再导入作品');
+  const flows = includeFlows ? prepareCharacterFlows(item) : [];
+  stopAuto();
+  try {
+    await putGameMedia(item.id, media);
+    await saveWrite;
+    if (busy) throw new Error('正在生成剧情，请稍后重试');
+    const staged = stageGameInstall(S, item);
+    if (!update) configureWorkspaceFromGame(item, staged);
+    installCharacterFlows(staged, item, flows);
+    if (!update && !item.manifest.assetOnly) openGameTimeline(staged, item);
+    else archiveTimeline(staged, staged.games);
+    clearPendingStageSave();
+    await persist(staged);
+    S = staged;
+  } catch (error) {
+    // The update contains only new paths. Never roll back previously
+    // installed files or leave a failed import in the live workspace.
+    await deleteGameMedia(item.id, update ? [...media.keys()] : null).catch(() => {});
+    throw error;
   }
 }
 
@@ -3841,9 +3994,11 @@ async function updateCompatibleGameLibrary(installed, incoming) {
   const existingPaths = new Set(Object.values(installed.manifest.assets));
   const required = installed.mediaRemoved ? media : new Map([...media].filter(([path]) => !existingPaths.has(path)));
   const item = {
-    ...installed, mediaRemoved: false, storyRemoved: false,
+    ...installed, lore: clone(installed.lore), timelines: (installed.timelines || []).map(t => ({ ...t })),
+    mediaRemoved: false, storyRemoved: false,
     manifest: {
       ...installed.manifest,
+      ...(manifest.characterWorkflows && { characterWorkflows: manifest.characterWorkflows }),
       assets: { ...manifest.assets, ...installed.manifest.assets },
       mediaCatalog: { ...manifest.mediaCatalog, ...installed.manifest.mediaCatalog },
       characterAliases: { ...installed.manifest.characterAliases, ...manifest.characterAliases },
@@ -3851,14 +4006,7 @@ async function updateCompatibleGameLibrary(installed, incoming) {
       assetLibraryVersion: manifest.assetLibraryVersion
     }
   };
-  try {
-    await putGameMedia(item.id, required);
-    await persist({ ...S, games: { ...S.games, [item.id]: item } });
-  } catch (error) {
-    await deleteGameMedia(item.id, [...required.keys()]).catch(() => {});
-    throw error;
-  }
-  S.games[item.id] = item;
+  await commitGameInstall(item, required, { update: true, includeFlows: !!manifest.characterWorkflows });
   if (S.story.gameId === item.id) await refreshGameMedia();
   if (modal.open) modal.close();
   render();
@@ -4189,7 +4337,6 @@ async function copySnippetText(text) {
 
 function connectionForm(kind) {
   if (kind === 'image') {
-    ensureImageWorkflowsState(S.settings);
     return `
       <div class="rf-page-head">
         <div>
@@ -4201,7 +4348,6 @@ function connectionForm(kind) {
     `;
   }
   if (kind === 'tts') {
-    ensureTtsWorkflowsState(S.settings);
     return `
       <div class="rf-page-head">
         <div>
@@ -4222,7 +4368,7 @@ function connectionForm(kind) {
           <h2>连接</h2>
           ${select('API 协议', 'protocol', c.protocol, protocols)}
           ${field('API 地址', 'baseUrl', c.baseUrl || '', { type: 'url', required: true })}
-          ${field('API Key', 'apiKey', c.apiKey, { type: 'password', placeholder: '仅在当前会话使用' })}
+          ${field('API Key', 'apiKey', c.apiKey, { type: 'password', placeholder: '保存在本机，清空后保存即可删除' })}
           ${field('模型名称', 'model', c.model, { required: true, placeholder: '填写模型 ID' })}
           ${select('运行模式', 'mode', S.settings.mode, [['demo', '本地演示'], ['live', 'AI 自主叙事']])}
           <div class="inline-actions">
@@ -4236,7 +4382,7 @@ function connectionForm(kind) {
           <div class="form-grid">
             ${field('温度', 'temperature', sampling.temperature, { type: 'number', min: 0, max: 2, step: 0.01, required: true })}
             ${field('Top-P', 'topP', sampling.topP ?? '', { type: 'number', min: 0, max: 1, step: 'any', placeholder: '服务端默认' })}
-            ${field('最大输出 tokens', 'maxTokens', sampling.maxTokens, { type: 'number', min: 256, max: 8192, required: true })}
+            ${field('最大输出 tokens', 'maxTokens', sampling.maxTokens ?? '', { type: 'number', min: 256, max: 8192, placeholder: '服务端默认' })}
             ${field('Top-K', 'topK', sampling.topK || '', { type: 'number', min: 1, max: 1000, step: 1, placeholder: '服务端默认' })}
           </div>
           <button class="btn primary" type="submit">保存采样参数</button>
@@ -4385,30 +4531,79 @@ function editDialoguePresetModal(preset) {
 function connectionsView() {
   const tabs = [['llm', '对话模型', 'play'], ['image', '图像生成', 'image'], ['tts', '语音合成', 'volume']];
   return `
-    ${pageTitle('模型与连接', '')}
+    ${pageTitle('模型与连接')}
     <div class="settings-tabs" role="tablist">
-      ${tabs.map(([v, t, i]) => `<button type="button" role="tab" aria-selected="${connectionTab === v}" class="${connectionTab === v ? 'active' : ''}" data-action="connection-tab" data-tab="${v}">${I(i)}<span>${t}</span></button>`).join('')}
+      ${tabs.map(([v, t, i]) => `<button type="button" id="connection-tab-${v}" role="tab" aria-controls="connection-panel" aria-selected="${connectionTab === v}" class="${connectionTab === v ? 'active' : ''}" data-action="connection-tab" data-tab="${v}">${I(i)}<span>${t}</span></button>`).join('')}
     </div>
-    ${connectionForm(connectionTab)}
+    <div id="connection-panel" role="tabpanel" aria-labelledby="connection-tab-${connectionTab}">${connectionForm(connectionTab)}</div>
   `;
 }
 
+function switchConnectionTab(tab) {
+  if (tab === connectionTab) return;
+  const panel = root.querySelector('#connection-panel');
+  if (!panel) return;
+  activeWorkflowStudio?.destroy();
+  activeWorkflowStudio = null;
+  connectionTab = tab;
+  for (const item of root.querySelectorAll('.settings-tabs [data-action="connection-tab"]')) {
+    const selected = item.dataset.tab === tab;
+    item.classList.toggle('active', selected);
+    item.setAttribute('aria-selected', String(selected));
+  }
+  panel.setAttribute('aria-labelledby', `connection-tab-${tab}`);
+  panel.innerHTML = connectionForm(tab);
+  if (tab === 'image') mountConnectionsImageWorkflow();
+  else if (tab === 'tts') mountConnectionsTtsWorkflow();
+}
+
+const THEME_PREVIEW_LINE = '窗外的雨渐渐停了。';
 function themeView() {
   return `
     ${pageTitle('外观与主题', '')}
     <div class="theme-page">
-      <section class="panel">${themeEditor(false)}</section>
-      <div class="theme-preview">
-        <div class="dialogue-box">
-          <div class="speaker-row">
-            <span class="speaker-name"><span class="speaker-dot" aria-hidden="true"></span>发言者</span>
-          </div>
-          <p>对话文字预览</p>
+      <section class="panel theme-page-editor" aria-label="自定义主题" tabindex="0">${themeEditor(false)}</section>
+      <section class="theme-preview" aria-labelledby="theme-preview-title">
+        <div class="theme-preview-header">
+          <h2 id="theme-preview-title">实时预览</h2>
         </div>
-        <span class="preview-caption">对话框实时预览</span>
-      </div>
+        <div class="theme-preview-scene">
+          <div class="dialogue-box">
+            <div class="speaker-row">
+              <span class="speaker-name"><span class="speaker-dot" aria-hidden="true"></span>发言者</span>
+            </div>
+            <p id="theme-preview-line">${THEME_PREVIEW_LINE}</p>
+          </div>
+        </div>
+      </section>
     </div>
   `;
+}
+
+let themePreviewFrame = 0;
+function previewThemeTyping() {
+  cancelAnimationFrame(themePreviewFrame);
+  const line = root.querySelector('#theme-preview-line');
+  const delay = Number(S.theme.textSpeed);
+  if (!line) return;
+  const sample = Array.from(THEME_PREVIEW_LINE);
+  if (!delay || !motionEnabled()) {
+    line.textContent = sample.join('');
+    return;
+  }
+  line.textContent = sample[0];
+  const started = performance.now();
+  let shown = 1;
+  const tick = now => {
+    if (!line.isConnected) return;
+    const count = Math.min(sample.length, 1 + Math.floor((now - started) / delay));
+    if (count !== shown) {
+      line.textContent = sample.slice(0, count).join('');
+      shown = count;
+    }
+    if (count < sample.length) themePreviewFrame = requestAnimationFrame(tick);
+  };
+  themePreviewFrame = requestAnimationFrame(tick);
 }
 
 function pluginsView() {
@@ -4504,7 +4699,7 @@ function mobileBottomNavHtml() {
     ['world', '世界书', 'globe']
   ];
   return tabs.map(([v, label, icon]) => `
-    <button type="button" class="mobile-nav-tab ${view === v && !menuOpen ? 'active' : ''}" data-action="nav" data-view="${v}" ${view === v ? 'aria-current="page"' : ''}>
+    <button type="button" class="mobile-nav-tab" data-action="nav" data-view="${v}">
       ${I(icon)}
       <span>${label}</span>
     </button>
@@ -4539,7 +4734,7 @@ function ensureShell() {
         <span><span class="status-dot live"></span> 本地存储</span>
       </footer>
     </div>
-    <nav class="mobile-bottom-nav" aria-label="快捷导航"></nav>
+    <nav class="mobile-bottom-nav" aria-label="快捷导航">${mobileBottomNavHtml()}</nav>
   `;
   shellMounted = true;
 }
@@ -4555,16 +4750,18 @@ function setMarkup(element, markup) {
 let sidebarAvatarSource;
 let sidebarAvatarUrl = '';
 let sidebarAvatarRequest = 0;
+function syncNavSelection(nav, highlight = true) {
+  for (const button of nav.querySelectorAll('[data-view]')) {
+    const current = button.dataset.view === view;
+    button.classList.toggle('active', current && highlight);
+    if (current && !button.hasAttribute('aria-current')) button.setAttribute('aria-current', 'page');
+    else if (!current && button.hasAttribute('aria-current')) button.removeAttribute('aria-current');
+  }
+}
+
 function syncSidebar() {
   const sidebar = root.querySelector('.sidebar-content');
-  for (const button of sidebar.querySelectorAll('[data-view]')) {
-    const active = button.dataset.view === view;
-    if (active === button.classList.contains('active')) continue;
-    button.classList.toggle('active', active);
-    if (active) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
-  }
-
+  syncNavSelection(sidebar);
   const name = S.story.player.name;
   const nameEl = sidebar.querySelector('.local-user-meta strong');
   if (nameEl.textContent !== name) nameEl.textContent = name;
@@ -4617,25 +4814,32 @@ function syncChrome() {
   root.classList.toggle('sidebar-collapsed', sidebarCollapsed);
   const toggle = root.querySelector('.sidebar-collapse-inner');
   const toggleLabel = sidebarCollapsed ? '展开侧边栏' : '收起侧边栏';
-  toggle.setAttribute('aria-expanded', String(!sidebarCollapsed));
-  toggle.setAttribute('aria-label', toggleLabel);
-  toggle.title = `${toggleLabel} (Ctrl+B)`;
+  if (toggle.getAttribute('aria-label') !== toggleLabel || !toggle.title) {
+    toggle.setAttribute('aria-expanded', String(!sidebarCollapsed));
+    toggle.setAttribute('aria-label', toggleLabel);
+    toggle.title = `${toggleLabel} (Ctrl+B)`;
+  }
   syncSidebar();
   const topbar = root.querySelector('.topbar');
   const mcpTakeover = isMcpTakeoverActive();
   setMarkup(topbar, topbarHtml(mcpTakeover));
+  const title = navs.find(([id]) => id === view)?.[1] || ({
+    personas: '用户卡', connections: '模型与连接', theme: '外观与主题'
+  })[view] || '故事舞台';
+  const breadcrumb = topbar.querySelector('.breadcrumb-current');
+  if (breadcrumb.textContent !== title) breadcrumb.textContent = title;
   const label = topbar.querySelector('.pill-text');
   const model = mcpTakeover ? '外部 Agent 额度'
     : S.settings.mode === 'live' ? llmDisplayLabel(S.settings.llm)
     : isStoryActive() ? `本地演示 · 第 ${S.story.turn + 1} 幕` : '等待载入剧本';
   if (label.textContent !== model) label.textContent = model;
-  setMarkup(root.querySelector('.mobile-bottom-nav'), mobileBottomNavHtml());
+  syncNavSelection(root.querySelector('.mobile-bottom-nav'), !menuOpen);
 }
 
 function toggleSidebar() {
   sidebarCollapsed = !sidebarCollapsed;
   try { localStorage.setItem('galgame.sidebarCollapsed', sidebarCollapsed ? '1' : '0'); } catch {}
-  syncChrome();
+  toggleRail(root, syncChrome);
 }
 
 function scheduleWorkflowSave() {
@@ -4775,7 +4979,7 @@ function showWorkflowConflictModal(error, { workflow = null, workflowKind = 'ima
   `);
 }
 
-function pickWorkspaceImageForWorkflowModal() {
+function pickWorkspaceImageForWorkflowModal(background = false) {
   const entries = collectNormalizedAssets(S, libraryRows()).filter(entry =>
     entry.row ? entry.roles.some(isImageRole) : entry.type !== 'custom-audio' && safeImage(entry.item.data));
   const packs = listAssetPacks(S, entries).filter(pack => pack.count);
@@ -4785,7 +4989,7 @@ function pickWorkspaceImageForWorkflowModal() {
   let page = 0;
 
   return new Promise(resolve => {
-    showModal('从素材库选取参考图', `
+    showModal(background ? '从素材库选择背景' : '从素材库选取参考图', `
       <div id="workflow-reference-picker"></div>
       <p class="form-error" role="status"></p>
       <div class="modal-actions">
@@ -4898,8 +5102,13 @@ function pickWorkspaceImageForWorkflowModal() {
         const entry = entries.find(item => item.key === node.dataset.referenceKey);
         if (!entry) return;
         selecting = true;
-        status.textContent = '正在读取参考图…';
+        status.textContent = '正在读取图片…';
         try {
+          if (background) {
+            resolve(entry.row ? entry.key : entry.item.data);
+            modal.close();
+            return;
+          }
           const dataUrl = await workflowReferenceImage(entry.row ? entry.key : entry.item.data);
           if (!modal.open || !host.isConnected) return;
           resolve({ dataUrl, name: entry.name, librarySource: entry.key });
@@ -4925,12 +5134,10 @@ function mountConnectionsImageWorkflow() {
   ensureImageWorkflowsState(S.settings);
   activeWorkflowStudio?.destroy();
   activeWorkflowStudio = mountImageWorkflowStudio(host, {
+    toast,
     getSettings: () => S.settings,
-    getPresets: () => ensureImageWorkflowsState(S.settings) && S.settings.imageWorkflowPresets,
-    getActiveWorkflow: () => {
-      const list = ensureImageWorkflowsState(S.settings);
-      return list.find(w => w.id === S.settings.activeImageWorkflowId) || list[0];
-    },
+    getPresets: () => S.settings.imageWorkflowPresets,
+    getActiveWorkflow: () => S.settings.imageWorkflows.find(w => w.id === S.settings.activeImageWorkflowId) || S.settings.imageWorkflows[0],
     selectWorkflow: id => {
       const list = ensureImageWorkflowsState(S.settings);
       if (list.some(w => w.id === id)) {
@@ -4952,8 +5159,7 @@ function mountConnectionsImageWorkflow() {
       wf.binding = { kind: 'custom', targetId: '', targetName: name };
       S.settings.imageWorkflows.push(wf);
       S.settings.activeImageWorkflowId = wf.id;
-      await save();
-      toast(`已创建工作流「${name}」`);
+      if (await save()) toast(`已创建工作流「${name}」`);
       return wf;
     },
     renameWorkflow: async () => {
@@ -4969,8 +5175,7 @@ function mountConnectionsImageWorkflow() {
       if (!name) return false;
       cur.name = name;
       if (cur.binding) cur.binding.targetName = name;
-      await save();
-      toast(`已重命名为「${name}」`);
+      if (await save()) toast(`已重命名为「${name}」`);
       return true;
     },
     duplicateWorkflow: async () => {
@@ -4984,8 +5189,7 @@ function mountConnectionsImageWorkflow() {
       });
       S.settings.imageWorkflows.push(copy);
       S.settings.activeImageWorkflowId = copy.id;
-      await save();
-      toast(`已复制工作流「${copy.name}」`);
+      if (await save()) toast(`已复制工作流「${copy.name}」`);
       return copy;
     },
     deleteWorkflow: async () => {
@@ -5008,8 +5212,7 @@ function mountConnectionsImageWorkflow() {
               if (v === cur.id) delete S.settings.assetWorkflowBindings[k];
             }
             S.settings.activeImageWorkflowId = DEFAULT_IMAGE_WORKFLOW_ID;
-            await save();
-            toast(`已删除工作流「${cur.name}」`);
+            if (await save()) toast(`已删除工作流「${cur.name}」`);
             resolve(true);
           }
         });
@@ -5029,8 +5232,7 @@ function mountConnectionsImageWorkflow() {
       if (!name) return;
       ensureImageWorkflowsState(S.settings);
       S.settings.imageWorkflowPresets.unshift(createCustomImagePreset(wf, name));
-      await save();
-      toast(`已保存自定义预设「${name}」`);
+      if (await save()) toast(`已保存自定义预设「${name}」`);
     },
     applyPreset: presetId => {
       ensureImageWorkflowsState(S.settings);
@@ -5046,28 +5248,31 @@ function mountConnectionsImageWorkflow() {
     deletePreset: async presetId => {
       ensureImageWorkflowsState(S.settings);
       S.settings.imageWorkflowPresets = S.settings.imageWorkflowPresets.filter(p => p.id !== presetId);
-      await save();
-      toast('已删除图片工作流预设');
+      if (await save()) toast('已删除图片工作流预设');
     },
     pickWorkspaceImage: () => pickWorkspaceImageForWorkflowModal(),
-    onKeepImage: async (imgDataUrl, idx, wf, targetLib = 'gallery') => {
+    getImageDestinations: workflowImageDestinations,
+    onKeepImage: async (imgDataUrl, idx, wf, target) => {
+      const { packId, destinations } = workflowImageDestinations(target.targetPackId);
+      const location = destinations.find(([id]) => id === target.targetDestination);
+      if (!location) throw new Error('请重新选择素材包和分类');
+      const [destination, path, category] = location;
       const record = {
-        id: uid(),
-        name: `${wf?.name || '工作流生图'} #${idx + 1}`,
-        data: imgDataUrl,
-        at: new Date().toISOString(),
-        kind: targetLib === 'assets' ? 'bg' : 'cg',
-        scene: S.story?.scene || wf?.name || '工作流试运行'
+        id: uid(), packId, category,
+        name: `${wf.name || '工作流生图'} #${idx + 1}`,
+        data: imgDataUrl, at: new Date().toISOString(),
+        kind: category === 'portrait' ? 'portrait' : 'bg',
+        scene: S.story?.scene || wf.name || '工作流试运行'
       };
-      if (targetLib === 'assets') {
-        S.assets.push(record);
-        assignNewAsset('asset', record);
-      } else {
-        S.gallery.unshift(record);
-        assignNewAsset('cg', record);
+      const patch = { assets: [...S.assets, record] };
+      if (destination.startsWith('folder:')) {
+        patch.libraryLocations = { ...S.libraryLocations, assets: {
+          ...S.libraryLocations.assets, [assetItemKey('asset', record)]: destination.slice(7)
+        } };
       }
-      await save();
-      toast(`已保留到${targetLib === 'assets' ? '素材库' : 'CG 相册'}`);
+      await persist({ ...S, ...patch });
+      Object.assign(S, patch);
+      toast(`已保留到素材库 / ${path}`);
     },
     onDownloadImage: async (imgDataUrl, idx, wf) => {
       const blob = await (await fetch(imgDataUrl)).blob();
@@ -5087,6 +5292,13 @@ function mountConnectionsImageWorkflow() {
       const res = await executeImageWorkflow(wf, {
         prompt: promptText,
         kind: 'background',
+        loadReferences: () => {
+          if (wf.binding?.kind !== 'character') return [];
+          const cards = [...S.characters, ...S.characterLibrary, ...(S.userCards || [])];
+          const bound = cards.find(c => c.imageWorkflowId === wf.id)
+            || cards.find(c => !c.imageWorkflowId && matchesWorkflowTarget(wf, 'character', c.id, c.gameMediaId));
+          return workflowCharacterImages(wf, [bound]);
+        },
         apiCall: api,
         refinePromptCall: refineWorkflowPromptWithLlm,
         adaptCustomApiCall: aiAdaptCustomApiCall,
@@ -5105,28 +5317,27 @@ function mountConnectionsImageWorkflow() {
       if (!ctx) return;
       view = ctx.view || 'characters';
       render(true);
-    },
-    toast
+    }
   });
 }
 
-async function openDedicatedImageWorkflow({ kind, targetId, targetName, existingWorkflowId = '', legacyOverride = null, returnView = 'characters', returnLabel = '返回', bindCallback }) {
+async function openDedicatedImageWorkflow({ kind, targetId, gameMediaId, targetName, existingWorkflowId = '', legacyOverride = null, returnView = 'characters', returnLabel = '返回', bindCallback }) {
   const list = ensureImageWorkflowsState(S.settings);
   const cleanName = String(targetName || '').trim() || (kind === 'character' ? '专属角色生图流' : '专属素材生图流');
   let wf = (existingWorkflowId && list.find(w => w.id === existingWorkflowId))
-    || findBoundImageWorkflow(list, kind, targetId);
+    || findBoundImageWorkflow(list, kind, targetId, gameMediaId);
   if (!wf) {
     const baseWf = list.find(w => w.id === DEFAULT_IMAGE_WORKFLOW_ID) || list[0];
     wf = createDedicatedImageWorkflow({
       name: cleanName,
-      binding: { kind, targetId, targetName: cleanName },
+      binding: { kind, targetId, gameMediaId, targetName: cleanName },
       baseWorkflow: baseWf,
       legacyOverride,
       legacyImageCfg: S.settings.image
     });
     list.push(wf);
   } else {
-    wf.binding = { kind, targetId, targetName: cleanName };
+    wf.binding = { kind, targetId, gameMediaId, targetName: cleanName };
   }
   bindCallback?.(wf.id);
   S.settings.activeImageWorkflowId = wf.id;
@@ -5165,6 +5376,7 @@ function mountConnectionsTtsWorkflow() {
   ensureTtsWorkflowsState(S.settings);
   activeWorkflowStudio?.destroy();
   activeWorkflowStudio = mountTtsWorkflowStudio(host, {
+    toast,
     getSettings: () => S.settings,
     getPresets: () => S.settings.ttsWorkflowPresets,
     getActiveWorkflow: () => S.settings.ttsWorkflows.find(w => w.id === S.settings.activeTtsWorkflowId) || S.settings.ttsWorkflows[0],
@@ -5189,8 +5401,7 @@ function mountConnectionsTtsWorkflow() {
       wf.binding = { kind: 'custom', targetId: '', targetName: name };
       S.settings.ttsWorkflows.push(wf);
       S.settings.activeTtsWorkflowId = wf.id;
-      await save();
-      toast(`已创建语音工作流「${name}」`);
+      if (await save()) toast(`已创建语音工作流「${name}」`);
       return wf;
     },
     renameWorkflow: async () => {
@@ -5206,8 +5417,7 @@ function mountConnectionsTtsWorkflow() {
       if (!name) return false;
       cur.name = name;
       if (cur.binding) cur.binding.targetName = name;
-      await save();
-      toast(`已重命名为「${name}」`);
+      if (await save()) toast(`已重命名为「${name}」`);
       return true;
     },
     duplicateWorkflow: async () => {
@@ -5221,8 +5431,7 @@ function mountConnectionsTtsWorkflow() {
       });
       S.settings.ttsWorkflows.push(copy);
       S.settings.activeTtsWorkflowId = copy.id;
-      await save();
-      toast(`已复制语音工作流「${copy.name}」`);
+      if (await save()) toast(`已复制语音工作流「${copy.name}」`);
       return copy;
     },
     deleteWorkflow: async () => {
@@ -5242,8 +5451,7 @@ function mountConnectionsTtsWorkflow() {
               if (c.ttsWorkflowId === cur.id) delete c.ttsWorkflowId;
             }
             S.settings.activeTtsWorkflowId = DEFAULT_TTS_WORKFLOW_ID;
-            await save();
-            toast(`已删除语音工作流「${cur.name}」`);
+            if (await save()) toast(`已删除语音工作流「${cur.name}」`);
             resolve(true);
           }
         });
@@ -5263,8 +5471,7 @@ function mountConnectionsTtsWorkflow() {
       if (!name) return;
       ensureTtsWorkflowsState(S.settings);
       S.settings.ttsWorkflowPresets.unshift(createCustomTtsPreset(wf, name));
-      await save();
-      toast(`已保存自定义语音预设「${name}」`);
+      if (await save()) toast(`已保存自定义语音预设「${name}」`);
     },
     applyPreset: presetId => {
       ensureTtsWorkflowsState(S.settings);
@@ -5280,8 +5487,7 @@ function mountConnectionsTtsWorkflow() {
     deletePreset: async presetId => {
       ensureTtsWorkflowsState(S.settings);
       S.settings.ttsWorkflowPresets = S.settings.ttsWorkflowPresets.filter(p => p.id !== presetId);
-      await save();
-      toast('已删除语音工作流预设');
+      if (await save()) toast('已删除语音工作流预设');
     },
     onKeepAudio: async (blob, wf, sampleText = '') => {
       const dataUrl = await new Promise((resolve, reject) => {
@@ -5301,8 +5507,7 @@ function mountConnectionsTtsWorkflow() {
       S.audioAssets ||= [];
       S.audioAssets.unshift(rec);
       assignNewAsset('audio', rec);
-      await save();
-      toast('已保留到音频库');
+      if (await save()) toast('已保留到音频库');
     },
     onDownloadAudio: async (blob, wf) => {
       const ext = (blob.type || '').includes('mpeg') ? 'mp3' : (blob.type || '').includes('opus') ? 'opus' : 'wav';
@@ -5318,6 +5523,7 @@ function mountConnectionsTtsWorkflow() {
       if (reason !== 'playback') syncLegacyTtsFromDefaultWorkflow(S.settings);
       scheduleWorkflowSave();
     },
+    onEnrollVoice: payload => api('voice-enroll', payload),
     onTestRun: async (wf, sampleText, onNodeStatus) => {
       const text = filterSpokenText(sampleText, 'assistant', ttsPlaybackForWorkflow(S.settings, wf).rules);
       if (!text) throw new Error('播放规则已跳过这段试听台词');
@@ -5351,21 +5557,20 @@ function mountConnectionsTtsWorkflow() {
       if (!ctx) return;
       view = ctx.view || 'characters';
       render(true);
-    },
-    toast
+    }
   });
 }
 
-async function openDedicatedTtsWorkflow({ targetId, targetName, existingWorkflowId = '', legacyOverride = null, defaultVoice = '', returnView = 'characters', returnLabel = '返回', bindCallback }) {
+async function openDedicatedTtsWorkflow({ targetId, gameMediaId, targetName, existingWorkflowId = '', legacyOverride = null, defaultVoice = '', returnView = 'characters', returnLabel = '返回', bindCallback }) {
   const list = ensureTtsWorkflowsState(S.settings);
   const cleanName = String(targetName || '').trim() || '专属语音工作流';
   let wf = (existingWorkflowId && list.find(w => w.id === existingWorkflowId))
-    || findBoundTtsWorkflow(list, 'character', targetId);
+    || findBoundTtsWorkflow(list, 'character', targetId, gameMediaId);
   if (!wf) {
     const baseWf = list.find(w => w.id === DEFAULT_TTS_WORKFLOW_ID) || list[0];
     wf = createDedicatedTtsWorkflow({
       name: cleanName,
-      binding: { kind: 'character', targetId, targetName: cleanName },
+      binding: { kind: 'character', targetId, gameMediaId, targetName: cleanName },
       baseWorkflow: baseWf,
       legacyOverride,
       defaultVoice,
@@ -5373,7 +5578,7 @@ async function openDedicatedTtsWorkflow({ targetId, targetName, existingWorkflow
     });
     list.push(wf);
   } else {
-    wf.binding = { kind: 'character', targetId, targetName: cleanName };
+    wf.binding = { kind: 'character', targetId, gameMediaId, targetName: cleanName };
   }
   bindCallback?.(wf.id);
   S.settings.activeTtsWorkflowId = wf.id;
@@ -5396,9 +5601,13 @@ function render(animateView = false) {
   applyTheme();
   syncChrome();
   const main = root.querySelector('#main');
+  const viewChanged = main.dataset.module !== view;
+  const themeScroll = view === 'theme' ? main.querySelector('.theme-page-editor')?.scrollTop : undefined;
+  main.dataset.module = view;
   main.innerHTML = views[view]();
+  if (themeScroll) main.querySelector('.theme-page-editor').scrollTop = themeScroll;
   if (view === 'assets') syncAssetSelection();
-  watchGamePortraits(root);
+  watchGamePortraits(main);
   if (view === 'play') {
     placeStageSourceTools();
     syncStageBackgroundAspect(root.querySelector('.stage'));
@@ -5409,7 +5618,7 @@ function render(animateView = false) {
   if (view === 'plugins' && memoryWorkflowView) {
     activeWorkflowStudio = memoryWorkflowView.mount(main.querySelector('#memory-workflow-studio-mount'));
   }
-  if (animateView && !runningOnAndroid) revealPage(main);
+  if (animateView && viewChanged) revealPage(main);
   if (view === 'play') syncLibraryStage().then(changed => {
     syncStageAudio();
     if (changed && view === 'play') updatePlayStageInPlace();
@@ -5432,7 +5641,7 @@ function updatePlayStageInPlace({ reveal = false } = {}) {
   const rollbackBtn = root.querySelector('.stage-tools [data-action="rollback"]');
   const cgBtn = root.querySelector('[data-action="cg"]');
   const autoBtn = root.querySelector('[data-action="auto"]');
-  const speakBtn = root.querySelector('[data-action="speak"]');
+  const speakBtn = root.querySelector('[data-action="speak"].tool');
 
   if (!stage || !box || stage.dataset.storyId !== st.id) return render();
 
@@ -5461,7 +5670,7 @@ function updatePlayStageInPlace({ reveal = false } = {}) {
   if (!busy && dialogueText && dialogueText.innerHTML !== rendered.dialogueHtml) {
     dialogueText.innerHTML = rendered.dialogueHtml;
   }
-  if (reveal && !busy && !runningOnAndroid) revealContent(dialogueText);
+  if (reveal && !busy && !S.theme.textSpeed) revealContent(dialogueText);
 
   const widgetsEl = root.querySelector('#stage-widgets');
   setMarkup(widgetsEl, stageWidgetsHtml(rendered.widgets));
@@ -5508,19 +5717,24 @@ function updatePlayStageInPlace({ reveal = false } = {}) {
   if (setMarkup(choicesEl, stageChoicesHtml(ending)) && reveal && !busy && st.choices.length) revealContent(choicesEl);
   setMarkup(footnoteEl, playFootnoteHtml());
   if (composerInput) {
+    composerInput.form.hidden = ['script', 'timeline'].includes(st.mode);
+    composerInput.form.querySelector('.composer-assist-btn').disabled = busy || !!ending;
     composerInput.disabled = busy || !!ending;
     if (!busy) composerInput.value = '';
   }
-  if (composerBtn) composerBtn.disabled = busy || !!ending;
+  if (composerBtn) {
+    composerBtn.disabled = busy || !!ending;
+    setMarkup(composerBtn, I(busy ? 'clock' : 'send'));
+  }
   if (rollbackBtn) rollbackBtn.disabled = busy || !(st.checkpoints.length || (st.mode === 'script' && canRollbackScript(sourceGame(), st.sourceReplay)));
   if (cgBtn) cgBtn.disabled = busy;
   if (autoBtn) {
     autoBtn.classList.toggle('selected', auto);
-    autoBtn.innerHTML = `${I(auto ? 'stop' : 'play')}<span>${auto ? '暂停' : '自动'}</span>`;
+    setMarkup(autoBtn, `${I(auto ? 'stop' : 'play')}<span>${auto ? '暂停' : '自动'}</span>`);
   }
   if (speakBtn) {
     speakBtn.classList.toggle('selected', speaking);
-    speakBtn.innerHTML = `${I('volume')}<span>${speaking ? '停止' : '语音'}</span>`;
+    setMarkup(speakBtn, `${I('volume')}<span>${speaking ? '停止' : '语音'}</span>`);
   }
 
   const inspector = root.querySelector('.inspector');
@@ -5570,7 +5784,7 @@ function dismissModal() {
     modal.close();
     return;
   }
-  modalExit = animateElement(modal, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(5px)' }], 160);
+  modalExit = animateElement(modal, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(4px)' }], 240);
   if (!modalExit) { modal.close(); return; }
   const animation = modalExit;
   const complete = () => {
@@ -5599,12 +5813,64 @@ modal.addEventListener('close', () => {
 
 let gameImportBusy = false;
 const gameUrls = new Map();
+const pendingStageMedia = new Map();
+let activeMediaGame;
+let activeMediaAssets;
+let mediaBytes = 0;
+let pinnedStageKeys = new Set();
+function clearStageMediaCache() {
+  for (const entry of gameUrls.values()) URL.revokeObjectURL(entry.url);
+  gameUrls.clear();
+  pendingStageMedia.clear();
+  activeMediaAssets = activeMediaGame = undefined;
+  mediaBytes = 0;
+}
+
+// The next line often needs an image or voice that an earlier idle task
+// is already loading. Share that request while keeping old games isolated.
+async function cacheStageMedia(game, candidates) {
+  if (!game) return;
+  const waits = new Set();
+  const missing = [];
+  for (const [key, path] of candidates) {
+    const item = gameUrls.get(key);
+    if (item) {
+      gameUrls.delete(key);
+      gameUrls.set(key, item);
+    } else if (pendingStageMedia.has(key)) {
+      waits.add(pendingStageMedia.get(key));
+    } else missing.push([key, path]);
+  }
+  if (missing.length) {
+    const batch = getGameMediaBatch(game.id, missing.map(([, path]) => path)).then(blobs => {
+      for (const [index, blob] of blobs.entries()) {
+        const [key] = missing[index];
+        if (!blob || pendingStageMedia.get(key) !== batch) continue;
+        gameUrls.set(key, { url: URL.createObjectURL(blob), bytes: blob.size });
+        mediaBytes += blob.size;
+      }
+      const budget = (runningOnAndroid ? 24 : 80) * 1024 * 1024;
+      for (const [key, entry] of gameUrls) {
+        if (gameUrls.size <= (runningOnAndroid ? 40 : 120) && mediaBytes <= budget) break;
+        if (pinnedStageKeys.has(key)) continue;
+        URL.revokeObjectURL(entry.url);
+        mediaBytes -= entry.bytes;
+        gameUrls.delete(key);
+      }
+    }).finally(() => {
+      for (const [key] of missing) if (pendingStageMedia.get(key) === batch) pendingStageMedia.delete(key);
+    });
+    for (const [key] of missing) pendingStageMedia.set(key, batch);
+    waits.add(batch);
+  }
+  if (waits.size) await Promise.all(waits);
+}
 let mediaRefresh = 0;
 let lastSourceCue = '';
 let sourceEffects;
 const stageGame = id => stageTimelineSource(S, S.games?.[id], 'game');
 const sourceGame = () => stageGame(S.story.gameId);
-const sourceUrl = asset => gameUrls.get(asset) || '';
+const sourceUrl = asset => gameUrls.get(asset)?.url || '';
 
 async function refreshGameMedia() {
   const version = ++mediaRefresh;
@@ -5617,13 +5883,16 @@ async function refreshGameMedia() {
     if (key && game && Object.hasOwn(game.manifest.assets, key)) paths.set(key, game.manifest.assets[key]);
   };
   if (game && stage) {
-    for (const key of [stage.bg, stage.bgm, stage.sfx, stage.voice, ...stage.sprites.map(s => s.src)]) addKey(key);
+    const audible = !S.settings.audio.muted;
+    for (const key of [stage.bg, ...stage.sprites.map(s => s.src)]) addKey(key);
+    if (audible) for (const key of [stage.bgm, stage.sfx, stage.voice]) addKey(key);
     let cur = replayNode(game, { nodeId: S.story.nodeId });
     for (let step = 0; step < 5 && cur; step++) {
       const nextId = cur.nextNodeId || cur.choices?.[0]?.targetNodeId;
       cur = nextId ? replayNode(game, { nodeId: nextId }) : null;
       if (!cur) break;
-      for (const key of [cur.bg, ...(cur.sprites || []).map(s => s.src), cur.sprite?.src]) {
+      const sounds = audible && step < 2 ? [cur.bgm, cur.sfx, cur.voice] : [];
+      for (const key of [cur.bg, ...(cur.sprites || []).map(s => s.src), cur.sprite?.src, ...sounds]) {
         if (key && Object.hasOwn(game.manifest.assets, key)) upcoming.set(key, game.manifest.assets[key]);
       }
     }
@@ -5647,36 +5916,20 @@ async function refreshGameMedia() {
       }
     }
   }
-  const sameGame = game?.id === activeMediaGame;
-  if (!sameGame) {
-    for (const [, url] of gameUrls) URL.revokeObjectURL(url);
-    gameUrls.clear();
+  if (game?.id !== activeMediaGame || game?.manifest.assets !== activeMediaAssets) {
+    clearStageMediaCache();
+    activeMediaGame = game?.id;
+    activeMediaAssets = game?.manifest.assets;
   }
-  const cacheMedia = async candidates => {
-    const missing = [...candidates].filter(([key]) => !gameUrls.has(key));
-    if (!game || !missing.length) return;
-    const blobs = await getGameMediaBatch(game.id, missing.map(([, path]) => path));
-    if (version !== mediaRefresh) return;
-    for (const [index, blob] of blobs.entries()) {
-      const [key] = missing[index];
-      if (blob && !gameUrls.has(key)) gameUrls.set(key, URL.createObjectURL(blob));
-    }
-    for (const [key, url] of gameUrls) {
-      if (gameUrls.size <= 180) break;
-      if (paths.has(key)) continue;
-      URL.revokeObjectURL(url);
-      gameUrls.delete(key);
-    }
-  };
-  await cacheMedia(paths);
+  pinnedStageKeys = new Set([...paths.keys(), ...upcoming.keys()]);
+  await cacheStageMedia(game, paths);
   if (version !== mediaRefresh) return;
-  activeMediaGame = game?.id;
   if ([...upcoming.keys()].some(key => !gameUrls.has(key))) {
     const prefetch = () => {
-      if (version === mediaRefresh) cacheMedia(upcoming).catch(() => {});
+      if (version === mediaRefresh) cacheStageMedia(game, upcoming).catch(() => {});
     };
-    if (typeof requestIdleCallback === 'function') requestIdleCallback(prefetch);
-    else setTimeout(prefetch, 50);
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(prefetch, { timeout: 100 });
+    else setTimeout(prefetch, 32);
   }
   syncStageAudio();
   const cue = game && S.story.mode === 'script' ? `${game.id}:${S.story.nodeId}:${S.story.turn}` : '';
@@ -5691,42 +5944,71 @@ async function refreshGameMedia() {
     void speak(undefined, { automatic: true });
   }
 }
-let activeMediaGame;
 
-const portraitUrls = new Set();
+// Keep a small, bounded set of reusable preview URLs across page switches.
+// Do not evict the URLs still being decoded by this page.
+const portraitUrls = new Map();
+const loadingPortraits = new Map();
+function portraitSource(target) {
+  const ref = target.dataset.libraryImage;
+  const parsed = ref ? parseMediaReference(ref) : null;
+  const game = S.games?.[parsed?.gameId || target.dataset.gameId];
+  if (!game || game.mediaRemoved) return null;
+  const path = parsed ? parsed.path : game.manifest.assets[target.dataset.gamePortrait];
+  return path && { ref: ref || mediaReference(game.id, path), path, game };
+}
+function usePortrait(target, item) {
+  const entry = portraitUrls.get(item.ref);
+  const cached = libraryUrls.get(item.ref) || (entry?.manifest === item.game.manifest && entry.url);
+  if (!cached) return false;
+  if (entry) {
+    portraitUrls.delete(item.ref);
+    portraitUrls.set(item.ref, entry);
+  }
+  target.src = cached;
+  return true;
+}
+
 const portraitObserver = new IntersectionObserver(entries => {
   for (const { target, isIntersecting } of entries) {
     if (!isIntersecting) continue;
     portraitObserver.unobserve(target);
-    if (target.dataset.libraryImage) {
-      const ref = target.dataset.libraryImage;
-      const cached = libraryUrls.get(ref);
-      if (cached) {
-        if (target.isConnected) target.src = cached;
-        continue;
-      }
-      loadLibraryUrl(ref).then(url => {
-        if (!url) return;
-        if (!target.isConnected) { URL.revokeObjectURL(url); return; }
-        target.src = url;
-        portraitUrls.add(url);
-      }).catch(() => {});
-      continue;
+    const item = portraitSource(target);
+    if (!target.isConnected || !item || usePortrait(target,item)) continue;
+    const { ref, path, game } = item;
+    let pending = loadingPortraits.get(ref);
+    if (!pending) {
+      pending = getGameMedia(game.id, path).catch(() => null).finally(() => loadingPortraits.delete(ref));
+      loadingPortraits.set(ref, pending);
     }
-    const game = S.games?.[target.dataset.gameId];
-    const path = game?.manifest.assets[target.dataset.gamePortrait];
-    if (path) getGameMedia(game.id, path).then(blob => {
-      if (!blob || !target.isConnected) return;
-      target.src = URL.createObjectURL(blob);
-      portraitUrls.add(target.src);
-    }).catch(() => {});
+    pending.then(blob => {
+      if (!blob || !target.isConnected || portraitSource(target)?.ref !== ref ||
+          S.games?.[game.id]?.manifest !== game.manifest || usePortrait(target,item)) return;
+      const url = URL.createObjectURL(blob);
+      portraitUrls.set(ref, { url, manifest: game.manifest, gameId: game.id, bytes: blob.size });
+      target.src = url;
+    });
   }
 });
+
 function watchGamePortraits(element) {
   portraitObserver.disconnect();
-  for (const url of portraitUrls) URL.revokeObjectURL(url);
-  portraitUrls.clear();
-  for (const thumbnail of element.querySelectorAll('[data-game-portrait], [data-library-image]')) portraitObserver.observe(thumbnail);
+  let budget = runningOnAndroid ? 8 * 1024 * 1024 : 16 * 1024 * 1024;
+  let remaining = runningOnAndroid ? 12 : 24;
+  for (const [ref, entry] of [...portraitUrls].reverse()) {
+    const game = S.games?.[entry.gameId];
+    if (!game?.mediaRemoved && game?.manifest === entry.manifest && remaining && entry.bytes <= budget) {
+      budget -= entry.bytes;
+      remaining--;
+    } else {
+      URL.revokeObjectURL(entry.url);
+      portraitUrls.delete(ref);
+    }
+  }
+  for (const thumbnail of element.querySelectorAll('[data-game-portrait], [data-library-image]')) {
+    const source = portraitSource(thumbnail);
+    if (!source || !usePortrait(thumbnail,source)) portraitObserver.observe(thumbnail);
+  }
 }
 
 let appInBackground = false;
@@ -5756,10 +6038,12 @@ function syncStageAudio() {
 }
 
 async function selectStageBgm(id) {
+  const wasMuted = S.settings.audio.muted;
   S.settings.audio.bgmId = id;
   if (id !== BGM_OFF) S.settings.audio.muted = false;
   await syncLibraryStage();
-  syncStageAudio();
+  if (wasMuted && !S.settings.audio.muted) await refreshGameMedia();
+  else syncStageAudio();
   await save();
 }
 
@@ -5767,7 +6051,7 @@ function inferSceneBgmKey(game, sceneText = '', moodText = '') {
   if (!game?.manifest?.assets) return '';
   const combined = `${sceneText} ${moodText}`.trim();
   if (!combined) return '';
-  const bgmRows = rowsForGame(game).filter(r => r.roles.includes('bgm'));
+  const bgmRows = bgmRowsForGame(game);
   if (!bgmRows.length) return '';
   const findStem = pattern => {
     const hit = bgmRows.find(r => pattern.test(r.source));
@@ -5828,10 +6112,8 @@ async function installGame(game) {
     item.lore.characters = attachGameVariants(item, item.lore.characters, rowsForGame(item));
   } else item.lore = deriveGameLore(item);
   if (Array.isArray(game.timeline?.workflows) && game.timeline.workflows.length) {
-    const bindBackground = node => {
-      const ref = parseMediaReference(node.bg);
-      return ref && Object.values(item.manifest.assets).includes(ref.path) ? { ...node, bg: mediaReference(id, ref.path) } : node;
-    };
+    const bindBackground = node => parseMediaReference(node.bg)
+      ? { ...node, bg: resolveGameAssetRef(item, node.bg) } : node;
     item.timelineWorkflows = game.timeline.workflows.filter(flow => flow && Array.isArray(flow.nodes)).map(flow => ({
       ...flow, nodes: flow.nodes.filter(Boolean).map(bindBackground)
     }));
@@ -5845,31 +6127,26 @@ async function installGame(game) {
       if (!st?.fork || !Array.isArray(st.choices) || !Array.isArray(st.history) || !Array.isArray(st.checkpoints) || typeof st.line?.text !== 'string' || !item.graph.nodes.some(n => n.id === branch.nodeId)) continue;
       const branchId = uid();
       replacements.set(memoryTimelineId(st), branchId);
-      const rekey = snapshot => ({ ...snapshot, memoryTimelineId: branchId, background: '', gameId: id, id: branchId, timelineId: branchId, mode: 'hijack', active: true, title: item.manifest.title });
-      item.timelines.push({ id: branchId, name: String(branch.name || '导入的分叉'), nodeId: branch.nodeId, story: rekey({ ...st, checkpoints: st.checkpoints.map(rekey) }) });
+      const rekey = snapshot => ({
+        ...snapshot, memoryTimelineId: branchId, background: resolveGameAssetRef(item, snapshot.background),
+        gameId: id, id: branchId, timelineId: branchId, mode: 'hijack', active: true, title: item.manifest.title
+      });
+      item.timelines.push({ id: branchId, badgeColor: branch.badgeColor, endingBadgeColor: branch.endingBadgeColor, name: String(branch.name || '导入的分叉'), nodeId: branch.nodeId, story: rekey({ ...st, checkpoints: st.checkpoints.map(rekey) }) });
     }
     for (const book of item.lore.subworlds) for (const entry of book.entries) {
       const replacement = replacements.get(entry.unlock?.timelineId);
       if (replacement) entry.unlock.timelineId = replacement;
     }
   }
-  try { await putGameMedia(id, media); }
-  catch (error) {
-    await deleteGameMedia(id).catch(() => {});
-    throw error;
-  }
-  S.games ||= {};
-  S.games[id] = item;
   item.mediaLibraryVersion = GAME_MEDIA_LIBRARY_VERSION;
-  configureWorkspaceFromGame(item);
+  await commitGameInstall(item, media);
   if (item.manifest.assetOnly) {
-    await save();
     if (modal.open) modal.close();
     openGameMediaCollection(item);
     toast(`已将《${item.manifest.title}》的立绘、CG、音频与世界书设定一次性配置入库`);
     return;
   }
-  await displayGame(item);
+  await displayGame(item, '', { installed: true });
   toast(`已一次性配置好《${item.manifest.title}》的剧本、世界书、角色立绘、CG 与音频`);
 }
 
@@ -5885,7 +6162,8 @@ async function runGameFileTask(files, form, initialMessage, task) {
   log.textContent = lines[0];
   try {
     const title = files[0].webkitRelativePath?.split('/')[0] || files[0].name.replace(/\.[^.]+$/, '');
-    await task({ title, log: report }, lines);
+    const progress = percent => { log.textContent = '正在校验 ZIP 条目 · ' + percent + '%'; };
+    await task({ title, log: report, progress }, lines);
   } catch (error) {
     report(error.message);
   } finally {
@@ -6144,12 +6422,13 @@ async function ensureBuiltinPlugins({ forceRestore = false } = {}) {
     } catch {}
   }
   if (!scannedApi) {
-    for (const url of BUILTIN_PLUGIN_MANIFESTS) {
+    const bundled = await Promise.all(BUILTIN_PLUGIN_MANIFESTS.map(async url => {
       try {
         const resp = await fetch(url, { cache: 'no-store' });
-        if (resp.ok) rawManifests.push(await resp.json());
-      } catch {}
-    }
+        return resp.ok ? await resp.json() : null;
+      } catch { return null; }
+    }));
+    rawManifests.push(...bundled.filter(Boolean));
   }
 
   const discovered = [];
@@ -6160,6 +6439,7 @@ async function ensureBuiltinPlugins({ forceRestore = false } = {}) {
       console.warn('Skipping invalid local plugin manifest:', err);
     }
   }
+  const discoveryChanged = JSON.stringify(localDiskPlugins) !== JSON.stringify(discovered);
   localDiskPlugins = discovered;
 
   if (forceRestore) {
@@ -6195,7 +6475,7 @@ async function ensureBuiltinPlugins({ forceRestore = false } = {}) {
     }
   }
   if (changed) await save();
-  return { changed, discovered: discovered.length, installedCount: S.plugins.length };
+  return { changed, discoveryChanged, discovered: discovered.length, installedCount: S.plugins.length };
 }
 
 async function installPlugin(plugin, destination) {
@@ -6210,7 +6490,9 @@ async function installPlugin(plugin, destination) {
       S.characterLibrary.unshift({ ...character, group: `插件 · ${plugin.name}` });
     }
   }
-  const message = `已安装插件「${plugin.name} v${plugin.version}」（${summarizePluginCapabilities(plugin).join(' / ')}）`;
+  const notices = pluginInstallNotices(plugin);
+  const message = `已安装插件「${plugin.name} v${plugin.version}」（${summarizePluginCapabilities(plugin).join(' / ')}）`
+    + notices.map(note => `\n${note}`).join('');
   if (destination) return finishLibraryImport(destination, message);
   await save();
   render();
@@ -6288,12 +6570,12 @@ function confirmSaveDeletion(ids) {
   });
 }
 
-async function displayGame(game, timeline = '') {
+async function displayGame(game, timeline = '', { installed = false } = {}) {
   stopAuto();
   stopSpeech();
   finishTyping();
   stageReplyOpen = false;
-  openGameTimeline(S, game, timeline);
+  if (!installed) openGameTimeline(S, game, timeline);
   if (modal.open) modal.close();
   const alreadyPlayingStage = view === 'play' && root.querySelector('.stage')?.dataset?.storyId === S.story.id;
   view = 'play';
@@ -6301,7 +6583,7 @@ async function displayGame(game, timeline = '') {
   if (alreadyPlayingStage) updatePlayStageInPlace({ reveal: true });
   else render();
   window.scrollTo({ top: 0, behavior: 'instant' });
-  await saveAfterStagePaint();
+  if (!installed) await saveAfterStagePaint();
 }
 
 async function launchGameWorkflow(game, workflow, nodeId) {
@@ -6353,13 +6635,22 @@ function gameForkPanel(game, nodeId) {
 async function exportGame(game, branchOnly) {
   archiveTimeline(S, S.games);
   const media = new Map();
-  for (const path of new Set(Object.values(game.manifest.assets))) media.set(path, await getGameMedia(game.id, path));
+  const paths = [...new Set(Object.values(game.manifest.assets))];
+  for (let offset = 0; offset < paths.length; offset += 96) {
+    const batch = paths.slice(offset, offset + 96);
+    const blobs = await getGameMediaBatch(game.id, batch);
+    batch.forEach((path, i) => {
+      if (!blobs[i]) throw new Error('缺少素材，无法完整导出：' + path);
+      media.set(path, blobs[i]);
+    });
+  }
   const branch = game.timelines.find(t => t.id === S.story.timelineId);
   const branches = branchOnly && branch ? [branch] : game.timelines;
-  const blob = await packGameZip({ ...game, media, timeline: {
+  const manifest = { ...game.manifest, characterWorkflows: exportCharacterFlows(S.settings, game, S) };
+  const blob = await packGameZip({ ...game, manifest, media, timeline: {
     branches, workflows: game.timelineWorkflows || [], activeWorkflowId: game.activeTimelineWorkflowId || ''
   } }, { asBlob: true });
-  downloadBlob(blob, `${game.manifest.title}${branchOnly && branch ? ' - ' + branch.name : ''}.zip`);
+  await downloadBlob(blob, `${game.manifest.title}${branchOnly && branch ? ' - ' + branch.name : ''}.zip`);
 }
 
 function storySourceSummary(sourceValue) {
@@ -6900,7 +7191,7 @@ function characterModal(index = -1, scope = 'story') {
               ${field('API 基础地址', 'llmOverrideBaseUrl', llmO.baseUrl || '', { placeholder: '留空继承全局' })}
               ${field('对话模型 ID', 'llmOverrideModel', llmO.model || '', { placeholder: '例如：gpt-4o 或 claude-sonnet-4-5' })}
             </div>
-            ${field('API Key（仅内存保存）', 'llmOverrideApiKey', llmO.apiKey || '', { type: 'password', placeholder: '留空继承全局会话密钥' })}
+            ${field('API Key（本机保存）', 'llmOverrideApiKey', llmO.apiKey || '', { type: 'password', placeholder: '留空继承全局密钥' })}
           </div>
 
           <div class="panel" style="padding:12px">
@@ -7190,7 +7481,7 @@ function syncSpeechIndicators() {
   if (voiceBtn) voiceBtn.classList.toggle('on', speaking);
   if (speakTool) {
     speakTool.classList.toggle('selected', speaking);
-    speakTool.innerHTML = `${I('volume')}<span>${speaking ? '停止' : '语音'}</span>`;
+    setMarkup(speakTool, `${I('volume')}<span>${speaking ? '停止' : '语音'}</span>`);
   }
 }
 
@@ -7372,42 +7663,65 @@ async function streamChatApi(payload, signal, onPartial) {
     const d = await response.json().catch(() => ({}));
     throw new Error(d.error || `请求失败 HTTP ${response.status}`);
   }
-  const reader = response.body.getReader();
-  const dec = new TextDecoder('utf-8');
-  let sseBuf = '';
-  let rawAccum = '';
-  let finalText = '';
-
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      sseBuf += dec.decode(value, { stream: true });
-      const lines = sseBuf.split(/\r?\n/);
-      sseBuf = lines.pop() ?? '';
-      for (const line of lines) {
-        if (!line.startsWith('data:')) continue;
-        const chunk = line.slice(5).trim();
-        if (!chunk) continue;
-        let ev;
-        try { ev = JSON.parse(chunk); } catch { continue; }
-        if (ev.error) throw new Error(ev.error);
-        if (ev.delta) {
-          rawAccum += ev.delta;
-          onPartial(rawAccum);
-        }
-        if (ev.done && typeof ev.text === 'string') finalText = ev.text;
-      }
+  const encoder = new TextEncoder();
+  let bytes = 0, partial = '';
+  for await (const event of readJsonEvents(response, STREAM_LIMIT * 2)) {
+    if (typeof event.delta === 'string' && event.delta) {
+      bytes += encoder.encode(event.delta).byteLength;
+      checkStreamSize(bytes);
+      partial += event.delta;
+      onPartial(partial);
     }
-  } finally {
-    await reader.cancel().catch(() => {});
+    if (event.done && typeof event.text === 'string') {
+      checkStreamSize(encoder.encode(event.text).byteLength);
+      return event.text;
+    }
   }
-  return finalText || rawAccum;
+  throw new Error('连接提前结束，本次对话未写入剧情。请重试。');
+}
+
+function startInsertion(game, name, instruction, cursor, fromEditor = false) {
+  const previous = S.story;
+  const draft = forkGameTimeline(S, game, { name, instruction, nodeId: cursor?.nodeId || previous.nodeId, draft: true }, cursor);
+  pendingInsertions.set(draft, previous);
+  stageReplyOpen = false;
+  if (fromEditor) {
+    modal.close();
+    view = 'play';
+    render();
+  } else {
+    const stage = root.querySelector('.stage');
+    if (stage) stage.dataset.storyId = draft.id;
+  }
+  return advance(instruction);
+}
+
+// Ignore a repeat tap on the old frame only until its replacement is
+// displayed. An IndexedDB flush may take longer and must not block reading.
+let advancingFrame = false;
+async function displayNextLine() {
+  const story = S.story;
+  const line = story.line;
+  advancingFrame = true;
+  try {
+    stopSpeech();
+    await refreshGameMedia();
+    if (story !== S.story || line !== S.story.line) return false;
+    if (view === 'play') {
+      updatePlayStageInPlace({ reveal: true });
+      autoSpeakStageLine();
+      scheduleAuto();
+    }
+    return true;
+  } finally {
+    advancingFrame = false;
+  }
 }
 
 async function advance(input = '', delta = {}, choiceIndex) {
+  if (advancingFrame) return;
   const timelineRun = S.story.mode === 'timeline' ? currentTimelineWorkflow(S) : null;
-  const freeTimelineReply = timelineRun && S.story.timelineNodeKind === 'player-free' && input.trim() && choiceIndex == null;
+  const freeTimelineReply = timelineRun && input.trim() && choiceIndex == null;
   if (timelineRun) {
     if (busy || S.story.endingId) return;
     if (!timelineRun.workflow) { toast('找不到此进度对应的时间轴，请读取原存档或重新开始', true); return; }
@@ -7432,12 +7746,7 @@ async function advance(input = '', delta = {}, choiceIndex) {
           timelineRun.project.currentNodeId = st.authoredNodeId;
           timelineRun.project.snapshot = makeSave(S, '自动进度');
         }
-        stopSpeech();
-        await refreshGameMedia();
-        updatePlayStageInPlace({ reveal: true });
-        await savePlaybackProgress();
-        autoSpeakStageLine();
-        scheduleAuto();
+        if (await displayNextLine()) await savePlaybackProgress();
       } catch (error) { stopAuto(); toast(error.message, true); }
       return;
     }
@@ -7455,19 +7764,16 @@ async function advance(input = '', delta = {}, choiceIndex) {
         nextChoicesCount: S.story.choices?.length || 0,
         prevChapter,
         nextChapter: S.story.chapter || '',
-        endingId: S.story.endingId || null,
-        endingTitle: S.story.endingTitle || '',
+        endingId: S.story.scriptFinished ? S.story.nodeId : null,
+        endingTitle: S.story.scriptFinished ? sourceGame()?.manifest.endings?.find(e => e.nodeId === S.story.nodeId)?.title : '',
         nodeId: S.story.nodeId || ''
       });
       if (turning) {
         S.saves = addSave(S.saves, makeSave(S, `自动快照 · ${turning.reason}`, { kind: 'auto', turningKey: turning.turningKey }));
       }
-      stopSpeech();
-      await refreshGameMedia();
-      updatePlayStageInPlace({ reveal: true });
-      await savePlaybackProgress();
-      autoSpeakStageLine();
-      scheduleAuto();
+      if (!await displayNextLine()) return;
+      if (turning) await saveAfterStagePaint();
+      else await savePlaybackProgress({ scriptLine:true });
     } catch (error) { toast(error.message, true); }
     return;
   }
@@ -7485,16 +7791,20 @@ async function advance(input = '', delta = {}, choiceIndex) {
           kind: 'auto',
           turningKey: `converge:${S.story.nodeId || ''}`
         }));
+        const stage = root.querySelector('.stage');
+        if (stage) stage.dataset.storyId = S.story.id;
         await refreshGameMedia();
-        await save();
-        render(true);
-        toast('已自然衔接回原作剧情，继续原作演出');
+        if (view === 'play') updatePlayStageInPlace({ reveal: true });
+        if (await saveAfterStagePaint()) toast('已自然衔接回原作剧情，继续原作演出');
         autoSpeakStageLine();
         scheduleAuto();
         return;
-      } catch {}
+      } catch (error) {
+        stopAuto();
+        toast(error.message || '回归原作失败，请检查目标节点', true);
+        return;
+      }
     }
-    S.story.fork.pendingRejoinNodeId = '';
   }
 
   const proj = stageTimelineSource(S, (S.stories || []).find(s => s.id === S.story.storyProjectId), 'story');
@@ -7514,9 +7824,7 @@ async function advance(input = '', delta = {}, choiceIndex) {
       const prevChoicesCount = S.story.choices?.length || 0;
       const prevAuthoredId = S.story.authoredNodeId || '';
       const prevTurn = S.story.turn || 0;
-      const { checkpoints: _cp, ...cpSnapshot } = S.story;
-      S.story.checkpoints.push(clone(cpSnapshot));
-      if (S.story.checkpoints.length > 48) S.story.checkpoints.shift();
+      pushStageCheckpoint(S.story);
       const speakerName = nextNode.speaker || '旁白';
       const lineText = nextNode.text || '';
       if (input) S.story.history.push({ role: 'user', content: input });
@@ -7579,12 +7887,10 @@ async function advance(input = '', delta = {}, choiceIndex) {
   const forcedSpeaker = targetedActor?.name || (S.characters.length ? '' : '旁白');
   const activeActor = targetedActor || (S.characters.length === 1 ? S.characters[0] : S.characters.find(c => c.name === S.story.line?.speaker));
   const turnStory = S.story;
-  const llmResolved = await resolveTurnLlm(activeActor, { refreshStatus: true });
-  if (S.story !== turnStory || busy) return;
-  activeTurnProtocol = llmResolved.config?.protocol || '';
+  activeTurnProtocol = isMcpTakeoverActive(activeActor) ? 'mcp' : '';
   const prevTurn = S.story.turn || 0;
   const prevChapter = S.story.chapter || '';
-  const prevImpact = S.story.fork?.impact || '';
+  const prevImpact = S.story.fork?.impactLevel || '';
   const prevRejoinNodeId = S.story.fork?.pendingRejoinNodeId || '';
   busy = true;
   const turnController = new AbortController();
@@ -7594,8 +7900,12 @@ async function advance(input = '', delta = {}, choiceIndex) {
   if (input.trim() && voiceSettings(activeUserVoiceCharacter()).autoUser) void speak(input, { role: 'user', automatic: true });
 
   try {
+    const llmResolved = await resolveTurnLlm(activeActor, { refreshStatus: true });
+    signal.throwIfAborted();
+    if (S.story !== turnStory) return;
+    activeTurnProtocol = llmResolved.config?.protocol || '';
     let result;
-    let streamedVisualText = false;
+    let streamedVisualText = '';
     const variables = {};
     if (llmResolved.mode === 'demo' || !isLlmConfigured(llmResolved.config)) {
       await new Promise(resolve => setTimeout(resolve, 420));
@@ -7604,23 +7914,29 @@ async function advance(input = '', delta = {}, choiceIndex) {
     } else {
       const stageCtx = S.story.mode === 'hijack' ? buildHijackStageContext(S, sourceGame()) : null;
       const messages = await buildLiveDialogueMessages(S, input, stageCtx, variables, signal);
-      const options = samplingOptions(S.settings);
+      const options = { ...samplingOptions(S.settings), stageJson: true };
       const useExternalMcp = hasMcpManagerPlugin();
       if (S.settings.streaming !== false) {
-        const rawText = await streamChatApi({ config: llmResolved.config, messages, options, useExternalMcp }, signal, rawAccum => {
+        let frame = 0;
+        let rawAccum = '';
+        let paintedSpeaker = '';
+        let paintedMood = '';
+        const paintPartial = () => {
+          frame = 0;
           if (signal.aborted || S.story !== turnStory) return;
           const partial = extractPartialTurn(rawAccum);
-          if (partial.speaker) {
+          const effSpeaker = forcedSpeaker || partial.speaker;
+          if (effSpeaker && effSpeaker !== paintedSpeaker) {
             const spEl = document.querySelector('.speaker-name');
             if (spEl) {
-              const effSpeaker = forcedSpeaker || partial.speaker;
+              paintedSpeaker = effSpeaker;
               const spColor = resolveSpeakerNameColor(S, effSpeaker, { game: sourceGame() });
               if (spColor) spEl.style.setProperty('--speaker-color', spColor);
               else spEl.style.removeProperty('--speaker-color');
               spEl.innerHTML = `<span class="speaker-dot" aria-hidden="true"></span>${E(effSpeaker)}`;
             }
           }
-          if (partial.mood) {
+          if (partial.mood && partial.mood !== paintedMood) {
             let moodEl = document.querySelector('.speaker-mood');
             const row = document.querySelector('.speaker-row');
             if (!moodEl && row) {
@@ -7628,41 +7944,59 @@ async function advance(input = '', delta = {}, choiceIndex) {
               moodEl.className = 'speaker-mood';
               row.querySelector('.speaker-name')?.after(moodEl);
             }
-            if (moodEl) moodEl.textContent = partial.mood;
-          }
-          if (partial.text != null) {
-            streamedVisualText = true;
-            const textEl = document.querySelector('#dialogue-text');
-            if (textEl) {
-              textEl.textContent = partial.text;
-              const caret = document.createElement('span');
-              caret.className = 'type-caret';
-              caret.setAttribute('aria-hidden', 'true');
-              textEl.appendChild(caret);
+            if (moodEl) {
+              paintedMood = partial.mood;
+              moodEl.textContent = partial.mood;
             }
           }
-        });
-        result = parseTurn(rawText);
+          const sentence = partial.text ? firstDialogueSentence(partial.text) : '';
+          if (sentence && sentence !== streamedVisualText) {
+            const textEl = document.querySelector('#dialogue-text');
+            if (!textEl) return;
+            streamedVisualText = sentence;
+            textEl.textContent = sentence;
+            const caret = document.createElement('span');
+            caret.className = 'type-caret';
+            caret.setAttribute('aria-hidden', 'true');
+            textEl.appendChild(caret);
+          }
+        };
+        try {
+          const rawText = await streamChatApi({ config: llmResolved.config, messages, options, useExternalMcp }, signal, partial => {
+            rawAccum = partial;
+            if (!frame) frame = requestAnimationFrame(paintPartial);
+          });
+          result = parseStageTurn(rawText, turnCharacter(S, input)?.name);
+        } finally {
+          if (frame) cancelAnimationFrame(frame);
+        }
       } else {
         const response = await api('chat', { config: llmResolved.config, messages, options, useExternalMcp }, signal);
-        result = parseTurn(response.text);
+        result = parseStageTurn(response.text, turnCharacter(S, input)?.name);
       }
     }
     signal.throwIfAborted();
     if (S.story !== turnStory) return;
+    result.text = firstDialogueSentence(result.text);
     if (forcedSpeaker) result.speaker = forcedSpeaker;
-    const memoryActor = turnCharacter(S, input);
-    const ending = commitTurn(S, result, input, delta);
+    const memoryOptions = { ...defaultMemory, ...S.settings.dialogueMemory };
+    const summarize = llmResolved.mode !== 'demo' && memoryOptions.enabled && memoryOptions.strategy !== 'inline' && memoryOptions.interval;
+    const ending = summarize
+      ? await commitTurnWithMemory(S, result, input, delta, (record, draft, actor) =>
+          refreshDialogueMemory(record, draft.story.history, llmResolved.config, signal, draft, actor), signal)
+      : commitTurn(S, result, input, delta);
+    if (S.story !== turnStory) return;
+    if (pendingInsertions.delete(turnStory)) {
+      const game = sourceGame();
+      (game.timelines ||= []).push({ id: turnStory.timelineId, name: turnStory.fork.name, nodeId: turnStory.fork.sourceNodeId });
+      if (editingStoryTarget?.kind === 'game' && editingStoryTarget.id === game.id) {
+        editingStoryTarget.selectedNodeId = 'fork:' + turnStory.timelineId;
+      }
+    }
     if (variables.chat) {
       S.story.promptVariables = variables.chat;
       S.settings.promptVariables = variables.global;
     }
-    const memoryOptions = { ...defaultMemory, ...S.settings.dialogueMemory };
-    if (llmResolved.mode !== 'demo' && memoryOptions.enabled && memoryOptions.strategy !== 'inline' && memoryOptions.interval) {
-      const record = stageMemoryRecord(turnStory, memoryActor, true);
-      await refreshDialogueMemory(record, turnStory.history, llmResolved.config, signal, S, memoryActor || null);
-    }
-    if (S.story !== turnStory) return;
     if (freeTimelineReply) {
       refreshTimelineChoices(S, compileTimeline(timelineRun.workflow, timelineRun.source || null, S.world.initialFlags));
     }
@@ -7670,20 +8004,6 @@ async function advance(input = '', delta = {}, choiceIndex) {
     if (S.story.mode === 'hijack') {
       const game = sourceGame();
       applyHijackStageDirection(S, game, result, input || (S.story.turn === 1 ? S.story.fork?.instruction : ''), { manualOverrides: stageSpriteOverrides() });
-      if (S.story.fork && !ending && result.rejoinCanonNodeId && result.branchImpact !== 'major') {
-        const candidateId = result.rejoinCanonNodeId === 'resume' ? S.story.fork.resumeNodeId : result.rejoinCanonNodeId;
-        const validTarget = game?.graph?.nodes?.find(n => n.id === candidateId && !n.internal);
-        const fallbackTarget = !validTarget && S.story.fork.resumeNodeId ? game?.graph?.nodes?.find(n => n.id === S.story.fork.resumeNodeId && !n.internal) : null;
-        const resolved = validTarget || fallbackTarget;
-        if (resolved) {
-          S.story.fork.pendingRejoinNodeId = resolved.id;
-          S.story.fork.status = 'converging';
-          S.story.choices = [
-            { text: '顺着对话回到原作剧情', delta: {}, rejoinCanonNodeId: resolved.id },
-            ...(S.story.choices || []).slice(0, 2)
-          ];
-        }
-      }
       if (S.story.sourceStage) {
         const nextBgm = inferSceneBgmKey(game, S.story.scene || result.scene, result.mood);
         if (nextBgm) S.story.sourceStage.bgm = nextBgm;
@@ -7713,7 +8033,7 @@ async function advance(input = '', delta = {}, choiceIndex) {
       nextChapter: S.story.chapter || '',
       prevTurn,
       prevImpact,
-      nextImpact: S.story.fork?.impact || '',
+      nextImpact: S.story.fork?.impactLevel || '',
       prevRejoinNodeId,
       nextRejoinNodeId: S.story.fork?.pendingRejoinNodeId || '',
       endingId: ending?.id || S.story.endingId || null,
@@ -7732,20 +8052,35 @@ async function advance(input = '', delta = {}, choiceIndex) {
     } else if (dynamicNotice) {
       toast(dynamicNotice);
     }
-    await save();
     if (S.story !== turnStory) return;
     busy = false;
     activeTurnProtocol = '';
-    updatePlayStageInPlace({ reveal: !streamedVisualText });
-    if (!streamedVisualText) typeLine();
-    autoSpeakStageLine();
-    scheduleAuto();
+    if (view === 'play') {
+      updatePlayStageInPlace({ reveal: !streamedVisualText });
+      if (!streamedVisualText) typeLine();
+      autoSpeakStageLine();
+      scheduleAuto();
+    } else syncChrome();
+    await saveAfterStagePaint();
   } catch (error) {
     if (S.story !== turnStory) return;
     busy = false;
     activeTurnProtocol = '';
     stopAuto();
-    updatePlayStageInPlace();
+    const previous = pendingInsertions.get(turnStory);
+    if (previous) {
+      pendingInsertions.delete(turnStory);
+      S.story = previous;
+      stageReplyOpen = view === 'play';
+      const stage = root.querySelector('.stage');
+      if (stage) stage.dataset.storyId = previous.id;
+      await refreshGameMedia();
+    }
+    if (view === 'play') {
+      updatePlayStageInPlace();
+      const draftInput = root.querySelector('#stage-inline-composer input[name="utterance"]');
+      if (previous && draftInput) draftInput.value = input;
+    }
     if (error.name !== 'AbortError') toast(error.message, true);
     else toast('已停止生成，剧情保持在原节点');
   } finally {
@@ -7759,24 +8094,8 @@ async function advance(input = '', delta = {}, choiceIndex) {
 
 function downloadBlob(blob, filename) {
   const safeName = filename.replace(/[<>:"/\\|?*]/g, '_');
-  if (window.AndroidBridge?.beginFile && blob.size > 4 * 1024 * 1024) {
-    writeAndroidBlob(blob, safeName).catch(error => toast(error.message, true));
-    return;
-  }
-  if (typeof window !== 'undefined' && window.AndroidBridge?.saveFile) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      const comma = result.indexOf(',');
-      const b64 = comma >= 0 ? result.slice(comma + 1) : '';
-      try {
-        window.AndroidBridge.saveFile(safeName, blob.type || 'application/octet-stream', b64);
-      } catch (err) {
-        toast(`保存失败：${err.message || err}`, true);
-      }
-    };
-    reader.readAsDataURL(blob);
-    return;
+  if (window.AndroidBridge?.beginDownload) {
+    return writeAndroidBlob(blob, safeName).catch(error => toast(error.message, true));
   }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -7788,22 +8107,16 @@ function downloadBlob(blob, filename) {
 
 async function writeAndroidBlob(blob, filename) {
   const bridge = window.AndroidBridge;
-  const token = bridge.beginFile();
-  if (!token) throw new Error('无法开始写入游戏包');
-  const chunkSize = 256 * 1024;
+  const token = bridge.beginDownload(filename, blob.type || 'application/octet-stream', blob.size);
+  if (!token) throw new Error('无法开始保存，请确认文件大小或稍后重试');
   try {
-    for (let offset = 0; offset < blob.size; offset += chunkSize) {
-      const data = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(',')[1]);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(blob.slice(offset, offset + chunkSize));
-      });
-      if (!bridge.appendFile(token, data)) throw new Error('无法写入游戏包分片');
-    }
-    if (!bridge.finishFile(token, filename, blob.type)) throw new Error('无法保存游戏包');
+    const response = await fetch('/api/android-download', {
+      method: 'POST', headers: { 'X-Download-Token': token }, body: blob
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.error || '文件保存失败');
   } finally {
-    bridge.cancelFile(token);
+    bridge.cancelDownload(token);
   }
 }
 
@@ -7847,21 +8160,7 @@ async function readJson() {
 async function imageFile() {
   const [file] = await chooseFile('image/png,image/jpeg,image/webp');
   if (!file) return null;
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 12 * 1024 * 1024) {
-    throw new Error('请上传 12 MB 以内的 PNG、JPEG 或 WebP 图片');
-  }
-  const data = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-  await new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = resolve;
-    img.onerror = () => reject(new Error('图片无法解码'));
-    img.src = data;
-  });
+  const data = await readReferenceFile(file);
   return { id: uid(), name: file.name, data, at: new Date().toISOString(), kind: 'upload' };
 }
 
@@ -7882,6 +8181,22 @@ async function imageData(src) {
     reader.onerror = reader.onabort = () => reject(new Error('参考图读取失败'));
     reader.readAsDataURL(blob);
   });
+}
+
+async function workflowCharacterImages(wf, chars) {
+  const priority = wf.binding?.targetId;
+  const byRole = chars.filter(Boolean).sort((a,b) => Number(b.id === priority) - Number(a.id === priority));
+  const refs = new Set();
+  for (const c of byRole) {
+    for (const value of new Set([c.reference, c.portrait])) {
+      const src = characterMediaRef(c, value);
+      if (!src || (parseMediaReference(src) && !libraryAsset(src))) continue;
+      refs.add(await workflowReferenceImage(src));
+      break;
+    }
+    if (refs.size === 4) break;
+  }
+  return [...refs];
 }
 
 async function workflowReferenceImage(src) {
@@ -7926,7 +8241,8 @@ function imageModal(kind = 'cg', index = 0, opts = {}) {
   const previous = opts.record;
   const scope = ['library', 'persona'].includes(opts.scope) ? opts.scope : 'story';
   const charList = cardListForScope(scope);
-  const c = charList?.[index];
+  const c = kind === 'cg' ? S.characters.find(card => card.name === S.story.line.speaker &&
+    card.imageWorkflowId?.startsWith('pack-')) : charList?.[index];
   const packId = opts.packId || (view === 'assets' ? assetNav.packId : '');
   const workflows = ensureImageWorkflowsState(S.settings);
   const wfRes = resolveImageWorkflowForTask(S.settings, { kind, character: c, packId, explicitWorkflowId: previous?.workflowId });
@@ -8017,19 +8333,26 @@ function cgRecordModal(record) {
     </div>`, true);
 }
 
+function workflowImageDestinations(requestedId) {
+  const entries = collectNormalizedAssets(S, libraryRows());
+  const packs = listAssetPacks(S, entries);
+  const packId = packs.some(pack => pack.id === requestedId) ? requestedId : '';
+  return { packs, packId, destinations: packId ? cgDestinations(packId, entries) : [] };
+}
+
 function cgDestinations(packId, entries) {
   const folders = getAllFoldersInPack(S, entries, packId);
   const names = new Map(folders.map(folder => [folder.id, folder]));
   return ASSET_CATEGORIES.filter(({ id }) => id !== 'audio').flatMap(({ id }) => {
     const categoryName = assetCategoryLabel(S, packId, id);
-    return [[`category:${id}`, categoryName], ...folders.filter(folder => folder.category === id).map(folder => {
+    return [[`category:${id}`, categoryName, id], ...folders.filter(folder => folder.category === id).map(folder => {
       const path = [folder.name];
       const seen = new Set([folder.id]);
       for (let parent = names.get(folder.parentId); parent && !seen.has(parent.id); parent = names.get(parent.parentId)) {
         seen.add(parent.id);
         path.unshift(parent.name);
       }
-      return [`folder:${folder.id}`, [categoryName, ...path].join(' / ')];
+      return [`folder:${folder.id}`, [categoryName, ...path].join(' / '), id];
     })];
   });
 }
@@ -8068,8 +8391,7 @@ async function storeConnection(form) {
     delete d.mode;
   }
   S.settings[kind] = { ...S.settings[kind], ...d };
-  await save();
-  return true;
+  return save({ requireConfig:true });
 }
 
 async function renderCardCoverPngBytes(char) {
@@ -8567,34 +8889,15 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'game-delete-timeline') {
-      const g = stageGame(el.dataset.gameId) || sourceGame();
-      const tlId = el.dataset.timelineId;
-      if (!g || !tlId) return;
-      const targetTl = (g.timelines || []).find(t => t.id === tlId);
-      if (!targetTl) return;
-      return confirmAction({
-        title: '删除分支线',
-        message: `确定删除 AI 分支「${targetTl.name}」吗？`,
-        confirmLabel: '确认删除',
-        onConfirm: async () => {
-          g.timelines = (g.timelines || []).filter(t => t.id !== tlId);
-          if (S.story.gameId === g.id && S.story.timelineId === tlId) {
-            openGameTimeline(S, g, '');
-            await refreshGameMedia();
-          }
-          await save();
-          if (editingStoryTarget?.kind === 'game' && editingStoryTarget.id === g.id && editingStoryTarget.selectedNodeId === `fork:${tlId}`) {
-            editingStoryTarget.selectedNodeId = '';
-          }
-          render();
-          toast(`已删除分支「${targetTl.name}」`);
-        }
-      });
+      return deleteGameBranch(stageGame(el.dataset.gameId) || sourceGame(), el.dataset.timelineId);
     }
+
     if (action === 'game-jump-target') {
       const game = stageGame(el.dataset.gameId) || sourceGame();
       if (!game) return;
-      game.replay = jumpReplay(game, el.dataset.nodeId);
+      const cursor = jumpReplay(game, el.dataset.nodeId);
+      game.replay = cursor;
+      game.replayHistory = [];
       return await displayGame(game);
     }
     if (action === 'game-fork-target') {
@@ -8630,8 +8933,8 @@ document.addEventListener('click', async event => {
       render(changed);
       if (changed) window.scrollTo({ top: 0, behavior: 'instant' });
       if (view === 'plugins') {
-        ensureBuiltinPlugins({ forceRestore: false }).then(({ changed: pluginChanged }) => {
-          if (view === 'plugins' && !memoryWorkflowView && (pluginChanged || localDiskPlugins.length)) render();
+        ensureBuiltinPlugins({ forceRestore: false }).then(({ changed: pluginChanged, discoveryChanged }) => {
+          if (view === 'plugins' && !memoryWorkflowView && (pluginChanged || discoveryChanged)) render();
         });
       }
       return;
@@ -8764,11 +9067,11 @@ document.addEventListener('click', async event => {
       if (S.story.mode === 'script') {
         const game = sourceGame();
         const entries = buildScriptHistory(game, game?.replay || S.story.sourceReplay, S.story.player?.name || '');
-        const rollbackCount = entries.filter(entry => !entry.isCurrent).length;
+        const rollbackCount = entries.filter(entry => !entry.isCurrent && !entry.inserted).length;
         showModal('故事回看', entries.length ? `
           <div class="history-summary">
-            <span>共记录 ${entries.length} 句原作对话</span>
-            <span>${rollbackCount ? `可点击任意前序对话右侧「回溯至此」跳转` : '推进后可选择性回溯到任意前序节点'}</span>
+            <span>共记录 ${entries.length} 句剧情对话</span>
+            <span>${rollbackCount ? `可点击前序原作节点右侧「回溯至此」跳转` : '推进后可选择性回溯到任意前序节点'}</span>
           </div>
           <div class="history-list">
             ${entries.map(entry => `
@@ -8779,7 +9082,7 @@ document.addEventListener('click', async event => {
                     <strong>${E(entry.speaker)}</strong>
                     ${entry.chapter ? `<span class="history-meta">${E(entry.chapter)}</span>` : ''}
                   </div>
-                  ${entry.isCurrent
+                  ${entry.inserted ? `<span class="history-badge">${entry.kind === 'user' ? '你的行动' : 'AI 回复'}</span>` : entry.isCurrent
                     ? '<span class="history-current-badge">当前</span>'
                     : button('rollback-to', '回溯至此', 'back', 'text-btn history-rollback-btn', `data-path-index="${entry.pathIndex}"`)}
                 </div>
@@ -8791,6 +9094,22 @@ document.addEventListener('click', async event => {
         ` : '<p class="muted">故事刚刚开始。推进后的对话会保存在这里。</p>', true);
       } else {
         const entries = buildStoryHistoryEntries(S.story);
+        const origin = S.story.mode === 'hijack' && S.story.fork?.sourceCursor;
+        if (origin?.interludes?.length) {
+          // Replace only the original script excerpt, retaining the fork checkpoint.
+          const firstTurn = S.story.history.findIndex(m => m.role === 'user');
+          const count = firstTurn < 0 ? S.story.history.length : firstTurn;
+          const prefix = buildScriptHistory(sourceGame(), origin, S.story.player?.name);
+          if (count && prefix.length) {
+            const anchor = entries[count - 1];
+            entries.splice(0, count, ...prefix.map(line => ({
+              ...line, kind: line.kind || 'assistant', turn: null,
+              checkpointIndex: line.isCurrent ? anchor.checkpointIndex : -1,
+              badge: line.isCurrent ? '分叉起点' : line.inserted ? 'AI 回复' : '原作前情',
+              isCurrent: line.isCurrent && firstTurn < 0
+            })));
+          }
+        }
         const rollbackCount = entries.filter(entry => entry.checkpointIndex >= 0).length;
         showModal('故事回看', entries.length ? `
           <div class="history-summary">
@@ -8959,9 +9278,7 @@ document.addEventListener('click', async event => {
           lastSourceCue = '';
           mediaRefresh++;
           selectedMediaGeneration++;
-          for (const [, url] of gameUrls) URL.revokeObjectURL(url);
-          gameUrls.clear();
-          activeMediaGame = undefined;
+          clearStageMediaCache();
           const game = sourceGame();
           if (game && S.story.mode === 'script') {
             game.replay = startReplay(game);
@@ -9377,7 +9694,7 @@ document.addEventListener('click', async event => {
         sourceEffects?.pause();
         stopSpeech();
       }
-      syncStageAudio();
+      await refreshGameMedia();
       await save();
       if (view === 'play') updatePlayStageInPlace();
       else render();
@@ -9917,6 +10234,30 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'upload-background') {
+      return showModal('更换背景', `<div class="inline-actions">
+        ${button('background-library', '从素材库选择', 'folder', 'primary')}
+        ${button('background-local', '从本地上传', 'upload', 'quiet')}
+      </div>`);
+    }
+    if (action === 'background-library') {
+      const ref = await pickWorkspaceImageForWorkflowModal(true);
+      if (!ref) return;
+      const previous = S.story.background;
+      S.story.background = ref;
+      try {
+        await syncLibraryStage();
+        if (!safeImage(ref)) throw new Error('背景图片已丢失，请重新选择');
+        await save();
+      } catch (error) {
+        S.story.background = previous;
+        throw error;
+      }
+      if (view === 'play') updatePlayStageInPlace();
+      else render();
+      return;
+    }
+    if (action === 'background-local') {
+      modal.close();
       const img = await imageFile();
       if (!img) return;
       S.assets.push(img);
@@ -10050,7 +10391,7 @@ document.addEventListener('click', async event => {
       S.theme = {
         ...defaultTheme, ...t,
         opacity: Math.max(0, Math.min(100, Number.isFinite(Number(t.opacity)) ? Number(t.opacity) : 92)),
-        radius: Math.max(0, Math.min(36, Number(t.radius) || 0)),
+        radius: normalizedRadius(t.radius),
         fontSize: Math.max(14, Math.min(28, Number(t.fontSize) || 17)),
         textSpeed: Math.max(0, Math.min(80, Number(t.textSpeed) || 0)),
         fontFamily: normalizeFontChoice(t.fontFamily, Boolean(customFont)),
@@ -10065,11 +10406,7 @@ document.addEventListener('click', async event => {
       render();
       return;
     }
-    if (action === 'connection-tab') {
-      connectionTab = el.dataset.tab;
-      render(true);
-      return;
-    }
+    if (action === 'connection-tab') return switchConnectionTab(el.dataset.tab);
     if (action === 'memory-settings') { view = 'connections'; connectionTab = 'llm'; render(true); return; }
     if (action === 'new-dialogue-preset' || action === 'import-dialogue-preset') {
       let raw, name;
@@ -10258,7 +10595,7 @@ document.addEventListener('click', async event => {
       const gameChar = pairedGame?.lore?.characters?.find(item => item.id === target.id && item.name === target.name);
       if (isTts) {
         await openDedicatedTtsWorkflow({
-          targetId: target.id,
+          targetId: target.id, gameMediaId: target.gameMediaId,
           targetName: charName,
           existingWorkflowId: form?.elements?.ttsWorkflowId?.value || target.ttsWorkflowId || '',
           legacyOverride: target.modelOverrides?.tts,
@@ -10275,7 +10612,7 @@ document.addEventListener('click', async event => {
       } else {
         await openDedicatedImageWorkflow({
           kind: 'character',
-          targetId: target.id,
+          targetId: target.id, gameMediaId: target.gameMediaId,
           targetName: charName,
           existingWorkflowId: form?.elements?.imageWorkflowId?.value || target.imageWorkflowId || '',
           legacyOverride: target.modelOverrides?.image,
@@ -11132,7 +11469,7 @@ document.addEventListener('click', async event => {
           <h3>让 AI 接过画笔与声音</h3>
           <p>在「模型与连接」填写服务地址、模型 ID 与密钥，保存后切至「真实 API」模式。对话、图像（OpenAI / Gemini / SD WebUI）与语音（浏览器语音 / OpenAI / ElevenLabs / GPT-SoVITS）彼此独立配置。</p>
           <h3>本地数据与隐私</h3>
-          <p>故事、素材与存档写入当前浏览器的 IndexedDB；API 密钥仅保留在当前标签页内存中，刷新后需重新输入。</p>
+          <p>故事、素材与存档写入当前浏览器的 IndexedDB；模型连接密钥保存在本机，导出作品时不包含密钥。</p>
           <h3>快捷操作</h3>
           <p><code>Enter</code> 发送回应；<code>Space</code> / <code>→</code> 完成打字或推进剧情；数字键 <code>1–4</code> 快速选择分支；<code>F</code> 切换全屏舞台；<code>H</code> 打开回看；<code>Ctrl/Cmd + S</code> 快速存档；<code>Esc</code> 关闭弹窗或退出全屏。</p>
         </div>
@@ -11148,9 +11485,50 @@ document.addEventListener('click', async event => {
   }
 });
 
+// Android can emit input at touchstart, before deciding that the gesture
+// scrolls the editor. Commit a tap on release or follow a horizontal drag.
+let themeTouch;
+document.addEventListener('pointerdown', event => {
+  if (event.pointerType !== 'touch' || !event.isPrimary) return;
+  const slider = event.target.closest('input[type="range"][data-theme]');
+  themeTouch = slider && {
+    slider, id: event.pointerId, x: event.clientX, y: event.clientY,
+    original: slider.value, pending: null, axis: ''
+  };
+}, { passive: true });
+
+document.addEventListener('pointermove', event => {
+  if (!themeTouch || themeTouch.id !== event.pointerId || themeTouch.axis) return;
+  const dx = Math.abs(event.clientX - themeTouch.x);
+  const dy = Math.abs(event.clientY - themeTouch.y);
+  if (Math.max(dx, dy) >= 6) themeTouch.axis = dx > dy ? 'x' : 'y';
+}, { passive: true });
+
+function finishThemeTouch(event) {
+  if (themeTouch?.id !== event.pointerId) return;
+  const { slider, original, pending, axis } = themeTouch;
+  themeTouch = null;
+  if (!slider.isConnected) return;
+  const next = event.type === 'pointercancel' || axis === 'y' ? original : pending;
+  if (next !== null && next !== slider.value) {
+    slider.value = next;
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
+document.addEventListener('pointerup', finishThemeTouch);
+document.addEventListener('pointercancel', finishThemeTouch);
+
 document.addEventListener('input', event => {
   const el = event.target;
   if (el.dataset.theme) {
+    if (themeTouch?.slider === el) {
+      if (themeTouch.axis !== 'x') {
+        themeTouch.pending = el.value;
+        el.value = themeTouch.original;
+        return;
+      }
+      themeTouch.pending = null;
+    }
     const k = el.dataset.theme;
     S.theme[k] = el.type === 'range' ? Number(el.value) : el.value;
     S.theme.name = '自定义';
@@ -11168,7 +11546,6 @@ document.addEventListener('input', event => {
     const labelSpan = document.querySelector('.theme-editor .section-label span');
     if (labelSpan) labelSpan.textContent = S.theme.name;
     document.querySelectorAll('.preset-dot.selected').forEach(d => { d.classList.remove('selected'); d.innerHTML = ''; });
-    save();
   }
   if (el.hasAttribute('data-stage-auto-voice')) {
     const { workflow } = resolveTtsWorkflowForTask(S.settings, { character: stageVoiceCharacter() });
@@ -11231,6 +11608,11 @@ async function ensureCustomFace() {
 
 document.addEventListener('change', async event => {
   const el = event.target;
+  if (el.dataset.theme) {
+    if (el.dataset.theme === 'textSpeed') previewThemeTyping();
+    await saveAfterStagePaint();
+    return;
+  }
   if (el.name === 'activeDialoguePreset' && view === 'connections') {
     S.settings.activeDialoguePresetId = el.value;
     await save();
@@ -11389,6 +11771,7 @@ document.addEventListener('change', async event => {
       S.theme.fontScope = el.value === 'dialogue' ? 'dialogue' : 'all';
     }
     S.theme.name = '自定义';
+    applyTheme();
     await save();
     render();
     const selector = `[data-font-setting="${el.dataset.fontSetting}"]`;
@@ -11717,27 +12100,19 @@ document.addEventListener('submit', async event => {
       return await doGameImport([...form.elements.files.files], form);
     }
     if (form.id === 'game-fork-form') {
+      if (busy) return;
       const game = stageGame(data.gameId) || sourceGame();
       if (!game) throw new Error('找不到对应的原作剧本');
       const utterance = (data.instruction || '').trim();
       if (!utterance) throw new Error('请填写主角的对话或行动');
       const branchName = (data.name || '').trim() || `对话「${utterance.slice(0, 12)}${utterance.length > 12 ? '…' : ''}」`;
       if (S.settings.mode === 'live' && !isMcpTakeoverActive() && !isLlmConfigured(S.settings.llm)) throw new Error('请设置叙事模型、启用 MCP 服务管理接手，或切换本地演示');
+      const cursor = resolveForkCursor(S, game, data.nodeId);
       openGameTimeline(S, game, S.story.gameId === game.id ? (S.story.timelineId || '') : '');
-      const created = forkGameTimeline(S, game, { ...data, name: branchName, instruction: utterance });
-      if (editingStoryTarget?.kind === 'game' && editingStoryTarget.id === game.id) {
-        editingStoryTarget.selectedNodeId = `fork:${created.timelineId}`;
-      }
-      stageReplyOpen = false;
-      modal.close();
-      view = 'play';
-      await refreshGameMedia();
-      await save();
-      render();
-      return advance(utterance);
+      return startInsertion(game, branchName, utterance, cursor, true);
     }
     if (form.id === 'stage-inline-composer') {
-      if (busy || !isStoryActive()) return;
+      if (busy || advancingFrame || !isStoryActive()) return;
       const utterance = (data.utterance || '').trim();
       if (!utterance) return;
       if (S.settings.mode === 'live' && !isMcpTakeoverActive() && !isLlmConfigured(S.settings.llm)) {
@@ -11749,15 +12124,7 @@ document.addEventListener('submit', async event => {
       if (S.story.mode === 'script' && sourceGame()) {
         const game = sourceGame();
         const autoName = `${(S.story.chapter || '插叙').slice(0, 8)} · 「${utterance.slice(0, 12)}${utterance.length > 12 ? '…' : ''}」`;
-        forkGameTimeline(S, game, { name: autoName, instruction: utterance, nodeId: S.story.nodeId });
-        if (stageEl) stageEl.dataset.storyId = S.story.id;
-        await refreshGameMedia();
-        await save();
-        if (document.fullscreenElement === stageEl) {
-          updatePlayStageInPlace();
-        } else {
-          render();
-        }
+        return startInsertion(game, autoName, utterance);
       } else {
         const inlineComposer = stageEl?.querySelector('#stage-inline-composer');
         if (inlineComposer) inlineComposer.hidden = true;
@@ -12425,7 +12792,7 @@ document.addEventListener('submit', async event => {
     }
     if (form.id === 'sampling-form') {
       const preset = activeDialoguePreset(S.settings, { edit: true });
-      Object.assign(preset, { temperature: Number(data.temperature), maxTokens: Number(data.maxTokens),
+      Object.assign(preset, { temperature: Number(data.temperature), maxTokens: data.maxTokens === "" ? null : Number(data.maxTokens),
         topP: data.topP === '' ? null : Number(data.topP), topK: Number(data.topK) });
       if (!await save()) return;
       toast('采样参数已保存到当前预设');
@@ -12445,7 +12812,7 @@ document.addEventListener('submit', async event => {
         S.story.memory = data.memory.slice(0, 160000);
         S.story.memoryVisibility = 'shared';
       }
-      if (!await save()) return;
+      if (!await save({ requireConfig:true })) return;
       toast('记忆设置已保存');
       return;
     }
@@ -12542,18 +12909,9 @@ document.addEventListener('submit', async event => {
           explicitWorkflowId: data.workflowId || ''
         });
         const wf = wfRes.workflow;
-        const primaryGen = wf?.nodes?.find(n => n.type === 'image-generate')?.data || S.settings.image;
-        if (kind === 'cg' && primaryGen.referenceMode === 'required' && chars.some(c => !c?.reference && !c?.portrait)) {
-          throw new Error('严格模式要求每位角色都绑定立绘或参考图，请先上传');
-        }
-        const refs = (await Promise.all(chars.map(async c => {
-          const src = characterMediaRef(c, c?.reference || c?.portrait);
-          if (kind === 'cg' && parseMediaReference(src) && !libraryAsset(src) && primaryGen.referenceMode !== 'required') return null;
-          return imageData(src);
-        }))).filter(Boolean);
         const r = await executeImageWorkflow(wf, {
           prompt: data.prompt,
-          references: refs,
+          loadReferences: () => workflowCharacterImages(wf, chars),
           kind,
           apiCall: api,
           refinePromptCall: refineWorkflowPromptWithLlm,

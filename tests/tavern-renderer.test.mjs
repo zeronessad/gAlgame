@@ -8,8 +8,7 @@ import {
   exportTavernPersonasBackup, parsePersonaImport
 } from '../src/tavern.js';
 import {
-  replaceMacros, applyRegexScripts,
-  extractFrontendWidgets, sanitizeInlineHtml, processTurnForDisplay,
+  replaceMacros, sanitizeInlineHtml, processTurnForDisplay,
   buildSandboxSrcdoc, buildBuiltinHudWidget
 } from '../src/renderer.js';
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMessages, commitTurn, initialState, makeSave, restoreSave, validateCharacter } from '../src/engine.js';
+import { buildMessages, commitTurn, extractPartialTurn, firstDialogueSentence, initialState, makeSave, restoreSave, validateCharacter } from '../src/engine.js';
 import {
   activeDialoguePreset, createDefaultDialoguePreset, defaultMemory, DEFAULT_DIALOGUE_PRESET_ID,
   dialogueSceneRules, parseDialoguePreset, samplingOptions, STAGE_OUTPUT_RULE_ID, updateDialogueMemory
@@ -233,6 +233,16 @@ test('upgrading an older default preset retains edited content, order, and sampl
   assert.ok(upgraded.prompts.some(rule => rule.identifier === STAGE_OUTPUT_RULE_ID));
   assert.equal(upgraded.prompts.some(rule => rule.identifier === 'storyDirection'), false);
   assert.equal(activeDialoguePreset(settings, { edit: true }), upgraded);
+});
+
+test('stage prompts request one Galgame line and the streaming display keeps one sentence', () => {
+  const state = initialState();
+  const preset = activeDialoguePreset(state.settings, { edit: true });
+  assert.match(preset.prompts.find(rule => rule.identifier === STAGE_OUTPUT_RULE_ID).content, /后续反应留到玩家下一次推进/);
+  assert.match(buildMessages(state, '继续').map(message => message.content).join('\n'), /每轮只写一句简短的角色台词或一句旁白/);
+  assert.equal(firstDialogueSentence(extractPartialTurn('{"text":"「你来了？！」她慢慢放下书。').text), '「你来了？！」');
+  assert.equal(firstDialogueSentence('版本是 2.5。再试一次吧。'), '版本是 2.5。');
+  assert.equal(firstDialogueSentence('你回来了\n她合上书。'), '你回来了');
 });
 
 test('adapters carry working sampling parameters and preserve positional instructions', async () => {

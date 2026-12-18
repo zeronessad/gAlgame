@@ -1,3 +1,63 @@
+function hasVisibleNodes(shell) {
+  const rect = shell.getBoundingClientRect?.();
+  const nodes = shell.querySelectorAll?.('.rf-node');
+  if (!rect || !nodes?.length) return true;
+  // One visible node in a multi-node graph can still leave every link
+  // outside the canvas. Check the endpoints once when restoring a legacy view.
+  let needed = Math.min(nodes.length, 2);
+  for (const node of nodes) {
+    const r = node.getBoundingClientRect();
+    const x = r.x + r.width / 2, y = r.y + r.height / 2;
+    if (x > rect.left && x < rect.right && y > rect.top && y < rect.bottom && --needed === 0) return true;
+  }
+  return false;
+}
+
+// A saved pan is relative to the old canvas. Keep a manual view within the
+// same window size, but do not strand its nodes after rotating or resizing.
+// This metadata rides along with the next edit; a resize never emits a save.
+const fittedViews = new WeakMap();
+export function observeTouchCanvas(read, fit, busy) {
+  if (!globalThis.ResizeObserver || !globalThis.matchMedia?.('(pointer: coarse)').matches) {
+    return { watch() {}, disconnect() {} };
+  }
+  let shell;
+  const observer = new ResizeObserver(entries => {
+    const box = entries.find(entry => entry.target === shell)?.contentRect;
+    if (!box?.width || !box.height || busy()) return;
+    const vp = read();
+    if (!vp) return;
+    const initial = vp.x === 0 && vp.y === 0 && vp.zoom === 1;
+    const last = fittedViews.get(vp);
+    const width = Math.round(box.width), height = Math.round(box.height);
+    const auto = last && vp.x === last.x && vp.y === last.y && vp.zoom === last.zoom;
+    const known = vp.canvasWidth > 0 && vp.canvasHeight > 0;
+    const resized = known && (Math.abs(width - vp.canvasWidth) > Math.max(20, width * .08) ||
+      Math.abs(height - vp.canvasHeight) > Math.max(20, height * .12));
+    if (!initial && !auto && !resized) {
+      if (known) return;
+      if (hasVisibleNodes(shell)) {
+        Object.assign(vp, { canvasWidth: width, canvasHeight: height });
+        return;
+      }
+    }
+    fit();
+    const next = read();
+    if (!next) return;
+    Object.assign(next, { canvasWidth: width, canvasHeight: height });
+    fittedViews.set(next, { ...next });
+  });
+  return {
+    watch(target, initiallyFitted = false) {
+      observer.disconnect();
+      if (initiallyFitted && read()) fittedViews.set(read(), { ...read() });
+      shell = target;
+      if (shell) observer.observe(shell);
+    },
+    disconnect() { observer.disconnect(); shell = null; }
+  };
+}
+
 function edgeNearPoint(shell, point) {
   return document.elementsFromPoint(point.x, point.y)
     .find(element => shell.contains(element) && element.matches('.rf-edge-hit, .rf-edge-label'));

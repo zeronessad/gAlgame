@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { parseTurn, resolveCharacterModelConfig, resolveEffectiveLlmMode } from '../src/engine.js';
 import { generateText, listMcpTools, streamText } from '../src/providers.js';
 import { server, mcpBridge } from '../server.mjs';
+import { withFileServer } from './isolated-server.mjs';
 
 async function withAppServer(fn) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -476,7 +477,7 @@ test('External Agent MCP project tools unpack, inspect, pack game packages and m
       nodes: [{ id: 'n1', chapter: '序章', sceneTitle: '咖啡厅', speaker: '千绘莉', text: '欢迎光临', choices: [] }]
     }));
 
-    await withAppServer(async ({ origin }) => {
+    await withFileServer(async ({ origin, root }) => {
       const init = await mcpPost(origin, {
         jsonrpc: '2.0', id: 1, method: 'initialize',
         params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'packager-agent', version: '1.0' } }
@@ -533,11 +534,49 @@ test('External Agent MCP project tools unpack, inspect, pack game packages and m
       const plugOut = JSON.parse(packPlugRes.data.result.content[0].text);
       assert.equal(plugOut.ok, true);
       assert.equal(plugOut.id, 'galgame-mcp-manager');
+      assert.ok((await fs.stat(path.join(root, plugOut.outputPath))).size > 0);
     });
   } finally {
     await fs.rm(tempWorkDir, { recursive: true, force: true }).catch(() => {});
-    await fs.rm(path.resolve('dist', 'unpacked', zipName), { force: true }).catch(() => {});
   }
+});
+
+test('remote MCP reads matching JSON-RPC data from a persistent SSE stream and cancels its reader', { timeout: 3000 }, async () => {
+  const encoder = new TextEncoder();
+  let cancelled = 0;
+  const client = { protocol:'mcp', baseUrl:'http://localhost/mock' };
+  const tools = await listMcpTools(client, null, async (_url, init) => {
+    const rpc = JSON.parse(init.body);
+    if (rpc.method === 'notifications/initialized') return new Response(null, { status:202 });
+    const result = rpc.method === 'tools/list' ? { tools:[{ name:'test-bridge' }] } : { protocolVersion:'2024-11-05' };
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (const item of [
+          {method:'notifications/progress',params:{progress:50}},
+          {id:900,error:{code:-1,message:'unrelated'}},
+          {id:rpc.id,result}
+        ]) controller.enqueue(encoder.encode('event: message\r\ndata: '+JSON.stringify(item)+'\r\n\r\n'));
+      },
+      cancel() { cancelled++; }
+    }), { headers:{'Content-Type':'text/event-stream'} });
+  });
+  assert.deepEqual(tools.map(t=>t.name), ['test-bridge']);
+  assert.equal(cancelled,2);
+  const mixed = [{id:2,result:{tools:[{name:'wrong'}]}},{id:4,result:{}}];
+  await assert.rejects(listMcpTools(client,null,async()=>Response.json(mixed)), /ID/);
+});
+
+test('long tool names remain unique after truncation and suffix collisions', () => {
+  const prefix = 'x'.repeat(70);
+  try {
+    mcpBridge.setExternalServers([{
+      id:'a', name:'Tools', url:'https://example.invalid/mcp', enabled:true, allowAiCall:true,
+      discoveredTools:[prefix, 'x'.repeat(50)+'_2', prefix+'b', prefix+'c'].map(name=>({ name }))
+    }]);
+    const names = mcpBridge.getActiveDynamicTools().map(t => t.safeName);
+    assert.equal(new Set(names).size, 4);
+    assert.ok(names.every(name => name.length <= 60));
+  } finally { mcpBridge.setExternalServers([]); }
 });
 
 test('External MCP servers expose tools, inject weather/location context into /api/chat and support AI tool-calling', async () => {

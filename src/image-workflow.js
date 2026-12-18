@@ -1,4 +1,6 @@
-import { MIN_WORKFLOW_ZOOM, arrangeWorkflowNodes, normalizeWorkflowEdgeLabel } from './workflow-layout.js';
+import { matchesWorkflowTarget } from './card-identity.js';
+import { updateInheritedConnections } from './local-config.js';
+import { normalizeWorkflowViewport, arrangeWorkflowNodes, normalizeWorkflowEdgeLabel } from './workflow-layout.js';
 import {
   WorkflowConflictError,
   detectImageWorkflowConflicts,
@@ -121,7 +123,7 @@ export function defaultGenerateNodeData(legacy = {}) {
     ? (typeof legacy.endpointUrl === 'string' && legacy.endpointUrl.trim()
       ? legacy.endpointUrl.trim()
       : (typeof legacy.baseUrl === 'string' && legacy.baseUrl.trim() ? legacy.baseUrl.trim() : 'http://127.0.0.1:7860'))
-    : (typeof legacy.baseUrl === 'string' && legacy.baseUrl.trim() ? legacy.baseUrl.trim() : 'https://api.openai.com/v1');
+    : (typeof legacy.baseUrl === 'string' && legacy.baseUrl.trim() ? legacy.baseUrl.trim() : normalizedProto === 'custom-http' ? '' : 'https://api.openai.com/v1');
   const resolvedEndpointUrl = wasSdWebui
     ? resolvedBaseUrl
     : (typeof legacy.endpointUrl === 'string' ? legacy.endpointUrl : '');
@@ -212,7 +214,8 @@ export function defaultPromptNodeData(overrides = {}) {
 export function defaultImageOutputNodeData(overrides = {}) {
   return {
     autoSaveMode: overrides.autoSaveMode === 'auto-library' ? 'auto-library' : 'ask',
-    targetLibrary: overrides.targetLibrary === 'assets' ? 'assets' : 'gallery',
+    targetPackId: typeof overrides.targetPackId === 'string' ? overrides.targetPackId : '',
+    targetDestination: typeof overrides.targetDestination === 'string' ? overrides.targetDestination : '',
     downloadFormat: ['png', 'webp', 'jpeg'].includes(overrides.downloadFormat) ? overrides.downloadFormat : 'png'
   };
 }
@@ -310,6 +313,7 @@ export function normalizeImageWorkflow(raw, legacyImageCfg = {}) {
     ? {
         kind: ['global', 'character', 'asset-pack', 'custom'].includes(raw.binding.kind) ? raw.binding.kind : 'custom',
         targetId: typeof raw.binding.targetId === 'string' ? raw.binding.targetId : '',
+        ...(typeof raw.binding.gameMediaId === 'string' && raw.binding.gameMediaId && { gameMediaId: raw.binding.gameMediaId }),
         targetName: typeof raw.binding.targetName === 'string' ? raw.binding.targetName : ''
       }
     : { kind: raw.id === DEFAULT_IMAGE_WORKFLOW_ID ? 'global' : 'custom', targetId: raw.id === DEFAULT_IMAGE_WORKFLOW_ID ? 'global' : '', targetName: '' };
@@ -319,11 +323,7 @@ export function normalizeImageWorkflow(raw, legacyImageCfg = {}) {
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '未命名生图工作流',
     binding,
     defaultBadgeColor: sanitizeBadgeColor(raw.defaultBadgeColor),
-    viewport: {
-      x: Number.isFinite(Number(vp.x)) ? Number(vp.x) : 0,
-      y: Number.isFinite(Number(vp.y)) ? Number(vp.y) : 0,
-      zoom: Number.isFinite(Number(vp.zoom)) ? Math.min(1.8, Math.max(MIN_WORKFLOW_ZOOM, Number(vp.zoom))) : 1
-    },
+    viewport: normalizeWorkflowViewport(vp),
     nodes,
     edges
   };
@@ -430,6 +430,7 @@ export function syncLegacyImageFromDefaultWorkflow(settings) {
   if (!genNode) return;
   const d = genNode.data || {};
   const p = paramNode?.data || {};
+  const previousConnection = settings.image;
   settings.image = {
     ...(settings.image || {}),
     protocol: d.protocol || 'openai',
@@ -449,6 +450,7 @@ export function syncLegacyImageFromDefaultWorkflow(settings) {
     controlnetModel: d.controlnetModel || '',
     referenceStrength: Number(d.referenceStrength) || 0.75
   };
+  updateInheritedConnections(settings,'image',previousConnection);
 }
 
 export function createDedicatedImageWorkflow({ name, binding, baseWorkflow = null, legacyOverride = null, legacyImageCfg = {} }) {
@@ -481,6 +483,7 @@ export function createDedicatedImageWorkflow({ name, binding, baseWorkflow = nul
     binding: {
       kind: binding?.kind || 'custom',
       targetId: binding?.targetId || '',
+      ...(binding?.gameMediaId && { gameMediaId: binding.gameMediaId }),
       targetName: binding?.targetName || String(name || '').trim()
     },
     viewport: { x: 0, y: 0, zoom: 1 },
@@ -489,9 +492,9 @@ export function createDedicatedImageWorkflow({ name, binding, baseWorkflow = nul
   };
 }
 
-export function findBoundImageWorkflow(workflows = [], kind, targetId) {
+export function findBoundImageWorkflow(workflows = [], kind, targetId, gameMediaId) {
   if (!Array.isArray(workflows) || !targetId) return null;
-  return workflows.find(wf => wf?.binding?.kind === kind && wf.binding.targetId === targetId) || null;
+  return workflows.find(wf => matchesWorkflowTarget(wf, kind, targetId, gameMediaId)) || null;
 }
 
 export function resolveImageWorkflowForTask(settings, { kind = 'background', character = null, packId = '', explicitWorkflowId = '' } = {}) {
@@ -501,10 +504,10 @@ export function resolveImageWorkflowForTask(settings, { kind = 'background', cha
     const explicit = byId(explicitWorkflowId);
     if (explicit) return { workflow: explicit, source: 'explicit' };
   }
-  if (kind === 'portrait' && character) {
+  if ((kind === 'portrait' || (kind === 'cg' && character?.imageWorkflowId?.startsWith('pack-'))) && character) {
     const charById = character.imageWorkflowId ? byId(character.imageWorkflowId) : null;
     if (charById) return { workflow: charById, source: 'character' };
-    const charByBinding = findBoundImageWorkflow(workflows, 'character', character.id);
+    const charByBinding = findBoundImageWorkflow(workflows, 'character', character.id, character.gameMediaId);
     if (charByBinding) return { workflow: charByBinding, source: 'character' };
   }
   if (packId) {
@@ -559,7 +562,7 @@ export function getNodeSubtitle(node) {
     return '直通';
   }
   if (node.type === 'image-output') {
-    return d.targetLibrary === 'assets' ? '预览 · 可存素材库' : '预览 · 可保留/下载';
+    return '预览 · 可保留/下载';
   }
   return '';
 }
@@ -826,6 +829,7 @@ export async function executeImageWorkflow(workflow, {
   prompt = '',
   negative = '',
   references = [],
+  loadReferences = null,
   kind = 'background',
   apiCall,
   refinePromptCall = null,
@@ -857,6 +861,15 @@ export async function executeImageWorkflow(workflow, {
   const incoming = new Map(ordered.map(n => [n.id, []]));
   for (const e of workflow.edges || []) {
     if (incoming.has(e.target) && incoming.has(e.source)) incoming.get(e.target).push(e.source);
+  }
+
+  const feedsGenerator = new Set(ordered.filter(n => n.type === 'image-generate').map(n => n.id));
+  for (const node of [...ordered].reverse()) {
+    if (feedsGenerator.has(node.id)) {
+      for (const id of incoming.get(node.id)) feedsGenerator.add(id);
+    } else if (node.type === 'reference-image' && node.data?.imageDataUrl) {
+      throw new Error('参考图未连接到图像生成节点，请先连线或清除该图');
+    }
   }
 
   const outputs = new Map();
@@ -959,7 +972,12 @@ export async function executeImageWorkflow(workflow, {
         onNodeStatus?.(node.id, 'done', detail);
       } else if (node.type === 'image-generate') {
         const d = node.data || {};
-        const combinedRefs = [...inheritedImages, ...inheritedRefs];
+        const combinedRefs = [...new Set([...inheritedImages, ...inheritedRefs])];
+        if (combinedRefs.length > 4) throw new Error('上游参考图超过 4 张，请减少输入');
+        if (!combinedRefs.length && loadReferences) {
+          references = await loadReferences();
+          loadReferences = null;
+        }
         const stepRefs = (combinedRefs.length ? combinedRefs : references).slice(0, 4);
         const effectiveNegative = [inheritedNegative, d.negative].filter(Boolean).join(', ');
         const applyParams = d.executionMode !== 'external-workflow' && inheritedParams;

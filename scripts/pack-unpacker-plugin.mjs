@@ -19,6 +19,9 @@ async function walk(dir, prefix = '') {
   return out;
 }
 
+// bin/ (GARbro-Mod) is bundled on purpose: the .zip is the only distribution channel for it,
+// because plugins/galgame-unpacker/bin is gitignored. Installing that .zip restores manifest
+// capabilities only; the executables must be placed under plugins/ by hand.
 const extraFiles = {};
 let totalBytes = 0;
 for (const rel of (await walk(pluginDir)).sort()) {

@@ -393,14 +393,17 @@ export function replaceProtagonistNamesInText(text, { game = null, playerName = 
   });
 }
 
-export function showReplay(state, game, cursor) {
+// One membership index per live stage. Loading a save replaces the array and
+// naturally drops its cache. Advancing a line only visits newly executed IDs.
+const exploredIndexes = new WeakMap();
+export function showReplay(state, game, cursor, firstNew = 0) {
   const n = replayNode(game, cursor);
   const stage = cursor.stage;
   const rawPlayerName = String(state?.story?.player?.name || '').trim();
   const effectivePlayer = rawPlayerName && rawPlayerName !== '旅人' ? rawPlayerName : '';
   const isPro = Boolean(n.isPlayer || isProtagonistSpeaker(n.speaker, game));
   Object.assign(state.story, {
-    mode: 'script', gameId: game.id, timelineId: '', nodeId: n.id,
+    mode: 'script', gameId: game.id, id: game.id, timelineId: '', nodeId: n.id,
     chapter: stage.chapter || '序章', scene: stage.sceneTitle || '',
     flags: clone(cursor.flags), turn: cursor.path.length - 1,
     line: {
@@ -416,10 +419,22 @@ export function showReplay(state, game, cursor) {
     sourceStage: clone(stage), sourceReplay: cursor, endingId: null,
     scriptFinished: !n.nextNodeId && !visibleChoices(n, cursor.flags).length
   });
+  delete state.story.fork;
   game.replay = cursor;
-  const explored = new Set(game.exploredNodeIds);
-  for (const id of cursor.path) explored.add(id);
-  game.exploredNodeIds = [...explored];
+  const ids = game.exploredNodeIds ||= [];
+  let explored = exploredIndexes.get(ids);
+  if (!explored || explored.size !== ids.length) {
+    explored = new Set(ids);
+    exploredIndexes.set(ids, explored);
+    firstNew = 0;
+  }
+  for (let i = firstNew; i < cursor.path.length; i++) {
+    const id = cursor.path[i];
+    if (!explored.has(id)) {
+      explored.add(id);
+      ids.push(id);
+    }
+  }
   if (state.story.scriptFinished) {
     const ending = (game.manifest.endings || []).find(e => e.nodeId === n.id);
     if (ending && !state.unlockedEndings.some(e => e.world === game.manifest.title && e.id === n.id)) {
@@ -450,7 +465,7 @@ export function applySaveTimelineState(state, snapshot) {
       };
       const index = game.timelines.findIndex(item => item.id === id);
       if (index < 0) game.timelines.push(entry);
-      else game.timelines[index] = entry;
+      else game.timelines[index] = { ...game.timelines[index], ...entry };
       return true;
     }
     return false;
@@ -523,6 +538,10 @@ export function restoreWorkspaceSnapshot(state, snapshot) {
     throw new Error('存档找不到当前剧情所用的时间轴工作流');
   }
   if (game && next.story.mode === 'script') {
+    // Earlier builds retained the archived branch identity after returning to the script.
+    next.story.id = game.id;
+    next.story.timelineId = '';
+    delete next.story.fork;
     const saved = next.story.sourceReplay;
     const target = next.story.nodeId || saved?.nodeId;
     if (!target || !replayNode(game, { nodeId: target })) throw new Error('找不到存档中的原作节点，请核对作品包版本');
@@ -624,17 +643,45 @@ export function replayStep(state, game, choiceIndex) {
   if (!next) return false;
   (game.replayHistory ||= []).push(game.replay);
   if (game.replayHistory.length > 30) game.replayHistory.shift();
-  showReplay(state, game, next);
+  showReplay(state, game, next, game.replay.path.length);
   return true;
 }
 
 /**
  * Build chronological dialogue log entries from the active script replay path.
  */
+function insertedLines(story) {
+  const lines = [];
+  for (let i = 0; i < story.history.length; i++) {
+    const message = story.history[i];
+    if (message.role !== 'assistant' || (!message.at && !Object.hasOwn(message, 'timelineAnchor'))) continue;
+    let turn;
+    try { turn = JSON.parse(message.content); } catch { continue; }
+    if (!turn?.text) continue;
+    const user = story.history[i - 1];
+    if (user?.role === 'user' && user.content && !user.autoContinue) {
+      lines.push({ speaker: story.player?.name || '主角', text: user.content, kind: 'user', ...(user.memoryAudience && { memoryAudience: user.memoryAudience }) });
+    }
+    lines.push({ speaker: turn.speaker || '旁白', text: turn.text, kind: 'assistant', ...(message.memoryAudience && { memoryAudience: message.memoryAudience }) });
+  }
+  return lines;
+}
+
+function restoreInterludes(previous, cursor) {
+  previous.interludes = (cursor.interludes || []).filter(entry => entry.pathIndex < previous.path.length - 1);
+  return previous;
+}
+
 export function buildScriptHistory(game, cursor = game?.replay, playerName = '') {
   if (!game?.graph?.nodes || !Array.isArray(cursor?.path) || !cursor.path.length) return [];
   const effectivePlayer = String(playerName || '').trim();
   const mappedName = effectivePlayer && effectivePlayer !== '旅人' ? effectivePlayer : '';
+  const byPosition = new Map();
+  for (const entry of cursor.interludes || []) {
+    if (cursor.path[entry.pathIndex] !== entry.nodeId) continue;
+    if (!byPosition.has(entry.pathIndex)) byPosition.set(entry.pathIndex, []);
+    byPosition.get(entry.pathIndex).push(...entry.lines);
+  }
   const entries = [];
   let chapter = '';
   let scene = '';
@@ -647,7 +694,7 @@ export function buildScriptHistory(game, cursor = game?.replay, playerName = '')
     let chosenText = '';
     if (Array.isArray(n.choices) && n.choices.length && pathIndex < cursor.path.length - 1) {
       const nextId = cursor.path[pathIndex + 1];
-      const chosen = n.choices.find(c => c.targetNodeId === nextId);
+      const chosen = n.choices[cursor.choiceIndices?.[pathIndex]] || n.choices.find(c => c.targetNodeId === nextId);
       if (chosen?.text) chosenText = replaceProtagonistNamesInText(chosen.text, { game, playerName: mappedName });
     }
     const isPro = Boolean(n.isPlayer || isProtagonistSpeaker(n.speaker, game));
@@ -660,10 +707,12 @@ export function buildScriptHistory(game, cursor = game?.replay, playerName = '')
       chapter: chapter || '序章',
       scene: scene || '',
       chosenText,
-      isCurrent: false
+      isCurrent: pathIndex === cursor.path.length - 1
     });
+    for (const line of byPosition.get(pathIndex) || []) {
+      entries.push({ ...line, inserted: true, stepIndex: entries.length, isCurrent: false, chapter, scene });
+    }
   }
-  if (entries.length) entries[entries.length - 1].isCurrent = true;
   return entries;
 }
 
@@ -689,10 +738,10 @@ export function rollbackScriptTo(state, game, targetPathIndex) {
   if (targetPathIndex == null) {
     const previous = game.replayHistory?.pop();
     if (previous) {
-      showReplay(state, game, previous);
+      showReplay(state, game, restoreInterludes(previous, cursor));
       return true;
     }
-    const entries = buildScriptHistory(game, cursor);
+    const entries = buildScriptHistory(game, cursor).filter(entry => !entry.inserted);
     if (entries.length < 2) return false;
     targetPathIndex = entries[entries.length - 2].pathIndex;
   }
@@ -717,38 +766,29 @@ export function rollbackScriptTo(state, game, targetPathIndex) {
     const previous = previousId && replayReachedNode(game, targetCursor.path.slice(0, -1), previousId);
     if (previous) game.replayHistory.push(previous);
   }
-  showReplay(state, game, targetCursor);
+  showReplay(state, game, restoreInterludes(targetCursor, cursor));
   return true;
 }
 
-function collectUpcomingCanon(game, sourceNodeId, limit = 6) {
-  const nodesMap = new Map((game?.graph?.nodes || []).map(n => [n.id, n]));
-  const stepReal = id => {
-    const seen = new Set();
-    let cur = nodesMap.get(id);
-    while (cur?.internal && !seen.has(cur.id)) {
-      seen.add(cur.id);
-      const nextId = cur.callNodeId || cur.branches?.[0]?.targetNodeId || cur.nextNodeId;
-      cur = nodesMap.get(nextId);
-    }
-    return cur || null;
-  };
+function collectUpcomingCanon(game, cursor, limit = 6) {
+  if (visibleChoices(replayNode(game, cursor), cursor.flags).length) {
+    return { resumeNodeId: cursor.nodeId, upcomingCanon: [] };
+  }
   const upcomingCanon = [];
-  const seen = new Set([sourceNodeId]);
-  const start = nodesMap.get(sourceNodeId);
-  let cur = start?.nextNodeId ? stepReal(start.nextNodeId) : null;
-  while (cur && !seen.has(cur.id) && upcomingCanon.length < limit) {
+  const seen = new Set([cursor.nodeId]);
+  // Follow the interpreter, including conditional jumps, and never cross a choice.
+  while (upcomingCanon.length < limit && (cursor = advanceReplay(game, cursor))) {
+    const cur = replayNode(game, cursor);
+    if (seen.has(cur.id)) break;
     seen.add(cur.id);
-    if (cur.text || cur.choices?.length) {
-      upcomingCanon.push({
-        id: cur.id,
-        speaker: cur.speaker || '旁白',
-        text: (cur.text || '').slice(0, 120),
-        chapter: cur.chapter || '',
-        scene: cur.sceneTitle || ''
-      });
-    }
-    cur = cur.nextNodeId ? stepReal(cur.nextNodeId) : null;
+    upcomingCanon.push({
+      id: cur.id,
+      speaker: cur.speaker || '旁白',
+      text: (cur.text || '').slice(0, 120),
+      chapter: cur.chapter || '',
+      scene: cur.sceneTitle || ''
+    });
+    if (cur.isEnding) break;
   }
   return {
     resumeNodeId: upcomingCanon[0]?.id || '',
@@ -765,6 +805,9 @@ export function convergeBranchToCanon(state, game, targetNodeId = '') {
   const targetNode = game.graph.nodes.find(n => n.id === target && !n.internal);
   if (!targetNode) throw new Error('目标原作节点不存在或不可到达');
 
+  const source = fork.sourceCursor || game.replay;
+  const next = source && target === fork.resumeNodeId ? advanceReplay(game, source) : null;
+  const cursor = source?.nodeId === target ? clone(source) : next?.nodeId === target ? next : jumpReplay({ ...game, replay: source }, target);
   fork.status = 'converged';
   fork.rejoinedNodeId = target;
   fork.pendingRejoinNodeId = '';
@@ -774,10 +817,19 @@ export function convergeBranchToCanon(state, game, targetNodeId = '') {
   const timeline = game.timelines?.find(t => t.id === state.story.timelineId);
   if (timeline) timeline.story = clone(state.story);
 
-  const cursor = jumpReplay(game, target);
+  const sourcePath = fork.sourcePath || source?.path || [];
+  const pathIndex = sourcePath.length - 1;
+  const lines = insertedLines(state.story);
+  if (lines.length && cursor.path[pathIndex] === fork.sourceNodeId && sourcePath.every((id, i) => cursor.path[i] === id)) {
+    cursor.interludes = [...(cursor.interludes || []), { pathIndex, nodeId: fork.sourceNodeId, lines }];
+    if (source?.nodeId === fork.sourceNodeId && cursor.path.length > source.path.length) {
+      (game.replayHistory ||= []).push(source);
+      if (game.replayHistory.length > 30) game.replayHistory.shift();
+    }
+  }
   showReplay(state, game, cursor);
   Object.assign(state.story, { memory: '', memoryCursor: 0, roleLongMemories: {}, characterMemories: [], history: [], checkpoints: [] });
-  delete state.story.promptVariables;
+  for (const key of ['promptVariables', 'memoryVisibility', 'lastDecisionTurn', 'lastDynamicChanges', 'endingTitle', 'endingDescription']) delete state.story[key];
   return state.story;
 }
 
@@ -1055,11 +1107,13 @@ export function applyHijackStageDirection(state, game, result, input = '', { man
   return stage;
 }
 
-export function forkGameTimeline(state, game, { name, instruction, nodeId, id = crypto.randomUUID() }) {
+export function resolveForkCursor(state, game, nodeId) {
   const sourcePath = state.story.gameId === game.id ? state.story.fork?.sourcePath : null;
-  const cursor = (sourcePath && replayReachedNode(game, sourcePath, nodeId)) || jumpReplay(game, nodeId);
-  const nodeMap = new Map(game.graph.nodes.map(n => [n.id, n]));
-  const past = cursor.path.map(id => nodeMap.get(id)).filter(n => n.text);
+  return game.replay?.nodeId === nodeId ? game.replay : (sourcePath && replayReachedNode(game, sourcePath, nodeId, state.story.fork.sourceCursor)) || jumpReplay(game, nodeId);
+}
+
+export function forkGameTimeline(state, game, { name, instruction, nodeId, id = crypto.randomUUID(), draft = false }, cursor = resolveForkCursor(state, game, nodeId)) {
+  const past = cursor.path.map((nodeId, index) => ({ node: replayNode(game, { nodeId }), index })).filter(row => row.node?.text && !row.node.internal);
   const rawPlayerName = String(state?.story?.player?.name || '').trim();
   const effectivePlayer = rawPlayerName && rawPlayerName !== '旅人' ? rawPlayerName : '';
   const original = n => {
@@ -1069,9 +1123,22 @@ export function forkGameTimeline(state, game, { name, instruction, nodeId, id = 
   };
   const highlights = past.slice(0, -12);
   const stride = Math.max(1, Math.ceil(highlights.length / 18));
-  const summary = highlights.filter((_, i) => i % stride === 0).map(n => original(n).slice(0, 150)).join('\n');
+  const summary = highlights.filter((_, i) => i % stride === 0).map(row => original(row.node).slice(0, 150)).join('\n');
+  const recent = [];
+  for (const { node, index } of past.slice(-12)) {
+    recent.push({ role: 'assistant', content: original(node) });
+    for (const entry of cursor.interludes || []) {
+      if (entry.pathIndex !== index || entry.nodeId !== node.id) continue;
+      for (const line of entry.lines) recent.push({
+        role: line.kind === 'user' ? 'user' : 'assistant',
+        content: line.kind === 'user' ? line.text : line.speaker + '：' + line.text,
+        ...(line.memoryAudience && { memoryAudience: [...line.memoryAudience] })
+      });
+    }
+  }
+  const history = recent.slice(-24);
   const node = replayNode(game, cursor);
-  const { resumeNodeId, upcomingCanon } = collectUpcomingCanon(game, node.id);
+  const { resumeNodeId, upcomingCanon } = collectUpcomingCanon(game, cursor);
   const isPro = Boolean(node.isPlayer || isProtagonistSpeaker(node.speaker, game));
   const story = {
     ...emptyStory(state.story.player), id, timelineId: id, gameId: game.id, nodeId: node.id,
@@ -1079,7 +1146,7 @@ export function forkGameTimeline(state, game, { name, instruction, nodeId, id = 
     chapter: cursor.stage.chapter || '序章', scene: cursor.stage.sceneTitle || describeGameBackground(game, cursor.stage.bg) || '',
     sourceStage: { ...clone(cursor.stage), sfx: '', voice: '' },
     flags: { ...state.world.initialFlags, ...cursor.flags }, memory: summary, memoryVisibility: 'narrator',
-    history: past.slice(-12).map(n => ({ role: 'assistant', content: original(n) })),
+    history,
     line: {
       speaker: resolveProtagonistSpeaker(node.speaker || '旁白', { game, playerName: effectivePlayer, isPlayer: isPro }),
       text: replaceProtagonistNamesInText(node.text || '', { game, playerName: effectivePlayer }),
@@ -1093,7 +1160,8 @@ export function forkGameTimeline(state, game, { name, instruction, nodeId, id = 
       summary,
       sourceNodeId: node.id,
       sourcePath: [...cursor.path],
-      recent: past.slice(-12).map(original).join('\n').slice(-6000),
+      sourceCursor: cursor,
+      recent: history.map(message => message.content).join('\n').slice(-6000),
       resumeNodeId,
       upcomingCanon,
       status: 'active',
@@ -1109,8 +1177,7 @@ export function forkGameTimeline(state, game, { name, instruction, nodeId, id = 
     story.loadedSaveLabel = state.story.loadedSaveLabel;
   }
   archiveTimeline(state, state.games);
-  game.timelines ||= [];
-  game.timelines.push({ id, name, nodeId: node.id, story: clone(story) });
+  if (!draft) (game.timelines ||= []).push({ id, name, nodeId: node.id, story: clone(story) });
   state.story = story;
   return story;
 }

@@ -211,7 +211,7 @@ export async function importStoryFiles(files, options = {}) {
       }
     }
   }
-  const entries = await selectGameFiles(files);
+  const entries = await selectGameFiles(files, options.progress);
   if (isZip && !options.root) {
     const manifest = entries.get('manifest.json') || [...entries].find(([path]) => /^[^/]+\/manifest\.json$/.test(path))?.[1];
     if (manifest) {

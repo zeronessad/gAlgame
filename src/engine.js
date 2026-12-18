@@ -4,11 +4,38 @@ import { activeStageSnapshot, isAutomaticSave, savedPackageKey, saveKind, scrubS
 import { collectActivePluginCapabilities } from './plugins.js';
 import { ensureImageWorkflowsState, scrubImagePresetSecrets, scrubImageWorkflowSecrets } from './image-workflow.js';
 import { ensureTtsWorkflowsState, scrubTtsPresetSecrets, scrubTtsWorkflowSecrets } from './tts-workflow.js';
-import { activeDialoguePreset, composeDialogueMessages, dialogueTemplateContext, renderAuthoredDialogue, DEFAULT_DIALOGUE_PRESET_ID, STAGE_OUTPUT_RULE_ID, DIALOGUE_OUTPUT_FORMAT } from './dialogue-settings.js';
+import { activeDialoguePreset, composeDialogueMessages, dialogueTemplateContext, renderAuthoredDialogue, DEFAULT_DIALOGUE_PRESET_ID, STAGE_OUTPUT_RULE_ID, DIALOGUE_OUTPUT_FORMAT, SINGLE_LINE_DIRECTION } from './dialogue-settings.js';
 import { createPromptRenderer } from './prompt-template.js';
 
 export const clone = value => structuredClone(value);
 export const SCHEMA = 'yume/1';
+/**
+ * Rollback checkpoints kept for the live stage. Every path that snapshots the stage
+ * (AI turns, authored timeline steps, script replay) shares this one budget so the
+ * three entry points can no longer drift apart.
+ */
+export const STAGE_CHECKPOINT_LIMIT = 48;
+/**
+ * Checkpoints carried inside a save record. A save is a milestone, not a full undo
+ * history: keeping the live 48 inside every one of the 30 automatic saves made save
+ * storage grow with the square of the session length.
+ */
+export const SAVED_CHECKPOINT_LIMIT = 12;
+
+/** Snapshot the stage for rollback, trimming the oldest entries past the budget. */
+export function pushStageCheckpoint(story) {
+  const { checkpoints, ...snapshot } = story;
+  checkpoints.push(clone(snapshot));
+  if (checkpoints.length > STAGE_CHECKPOINT_LIMIT) checkpoints.splice(0, checkpoints.length - STAGE_CHECKPOINT_LIMIT);
+  return checkpoints.length;
+}
+
+/** Keep only the most recent checkpoints that belong inside a save record. */
+export function trimStageCheckpointsForSave(story) {
+  const checkpoints = Array.isArray(story?.checkpoints) ? story.checkpoints.slice(-SAVED_CHECKPOINT_LIMIT) : [];
+  // Clone the reduced shape, not the whole stage, so dropped checkpoints are never copied.
+  return clone({ ...story, checkpoints });
+}
 export const defaultCharacter = {
   id: 'character-default', name: '', subtitle: '', age: 22,
   personality: '', appearance: '', tags: '',
@@ -361,11 +388,7 @@ export function validateCharacter(c) {
   };
 }
 
-export function characterIdentityKey(card) {
-  return card.gameMediaId
-    ? `game-character:${encodeURIComponent(card.gameMediaId)}:${encodeURIComponent(card.id)}`
-    : `character:${card.id}`;
-}
+export { characterIdentityKey } from './card-identity.js';
 
 export function validateSubWorld(sw) {
   if (!isObj(sw) || typeof sw.name !== 'string' || !sw.name.trim()) fail('子世界书必须包含名称');
@@ -585,7 +608,8 @@ export function applyDelta(flags, delta = {}) {
 }
 export function checkEnding(world, flags) {
   return world.endings.find(e => {
-    const pass = e.conditions.map(c => { const v = flags[c.flag] ?? 0; return c.op === '>=' ? v >= c.value : c.op === '<=' ? v <= c.value : c.op === '>' ? v > c.value : c.op === '<' ? v < c.value : v === c.value; });
+    if (!e.conditions?.length) return false;
+    const pass = e.conditions.map(c => { if (!Object.hasOwn(flags, c.flag)) return false; const v = flags[c.flag]; return c.op === '>=' ? v >= c.value : c.op === '<=' ? v <= c.value : c.op === '>' ? v > c.value : c.op === '<' ? v < c.value : v === c.value; });
     return e.mode === 'any' ? pass.some(Boolean) : pass.every(Boolean);
   }) ?? null;
 }
@@ -696,10 +720,19 @@ export function resolveCharacterModelConfig(character, kind, settings = {}) {
     return { config: { ...globalCfg }, mode: settings?.mode || 'demo', isCustom: false };
   }
   const merged = { ...globalCfg };
+  // A model-only override may share a connection. Changing its destination
+  // must never carry a different provider's credential to the new URL.
+  const destinationChanged = ['protocol', 'baseUrl', 'endpointUrl'].some(key =>
+    typeof raw[key] === 'string' && raw[key].trim() && raw[key].trim() !== globalCfg[key]?.trim());
+  if (destinationChanged) {
+    merged.apiKey = '';
+    delete merged.headers;
+    if (!raw.endpointUrl?.trim()) delete merged.endpointUrl;
+  }
   for (const [k, v] of Object.entries(raw)) {
     if (['enabled', 'mode'].includes(k)) continue;
     if (typeof v === 'string') {
-      if (v.trim() || (k === 'apiKey' && raw.protocol && raw.protocol !== globalCfg.protocol)) merged[k] = v.trim();
+      if (v.trim()) merged[k] = v.trim();
     } else if (typeof v === 'number' && Number.isFinite(v)) {
       merged[k] = v;
     }
@@ -752,7 +785,7 @@ export function buildMessages(state, input, pluginCaps = null, stageContext = nu
     ? '可在 "delta" 调整已有数值（单次变化不超过 -2 至 +2）。当玩家对话或剧情发展确实开启了现有数值与结局尚未覆盖的重要关系、约定、线索或路线转折时，可选择性补充 "newFlags"（每回合最多2项，格式 {"key":"简体中文数值名","initial":0,"delta":1,"reason":"简短原因"}，名称2~10字且不与现有数值重复，initial 取 -10~10、delta 取 -2~2）与 "newEndings"（每回合最多1项，格式 {"title":"结局标题","description":"结局描述","mode":"all"或"any","conditions":[{"flag":"数值名","op":">=","value":4}]}，条件须设置尚需后续推进的目标阈值，切勿在日常闲聊中滥造）；无需新增时留空 []；不能凭空声称普通结局，系统按数值规则判定。'
     : '只能增减已定义数值，每次delta不超过2；不能凭空声称结局，系统按数值判定。';
   const dynamicJsonFields = allowDynamic ? ',"newFlags":[],"newEndings":[]' : '';
-  const forkJsonFields = fork ? ',"branchImpact":"minor或major","rejoinCanonNodeId":"","independentEnding":null' : '';
+  const forkJsonFields = fork ? ',"decisionPoint":false,"branchImpact":"minor或major","rejoinCanonNodeId":"","independentEnding":null' : '';
   const context = {
     ...dialogueTemplateContext({ ...state, characters: cast }, actor, input || '', recalledMemory),
     hasStageMedia: Boolean(stageContext || !isChat && backgrounds.length),
@@ -806,7 +839,8 @@ export function buildMessages(state, input, pluginCaps = null, stageContext = nu
   const canonMemory = fork && !actor && settings.dialogueMemory?.enabled !== false
     ? `\n原作截至分叉节点的前情：${fork.summary}\n分叉前最近对话：${fork.recent}` : '';
   const takeover = fork
-    ? `${canonMemory}\n玩家扮演主角「${story.player?.name || '旅人'}」在此时主动插话/行动：${fork.instruction}${upcomingLines}`
+    ? `${canonMemory}\n玩家扮演主角「${story.player?.name || '旅人'}」在此时主动插话/行动：${fork.instruction}${upcomingLines}
+当前分支第${story.turn + 1}轮。默认按 minor 回应插话，用一两句自然接回紧邻的原文，不复述下一句。普通问答、过场、回归均令 choices=[]。只有必须由玩家决定且会改变路线或关系的关键抉择才填 decisionPoint=true 和两个不同选项。仅不可逆的因果改变用 major。新路线先通过 newEndings 建立尚未满足的条件。数值达标仅代表具备资格，必须等独立路线的核心冲突解决、结局描述中的事件确实发生，才用 independentEnding.title 原样填写已登记且满足条件的结局名，否则填 null。`
     : '';
   const flagEntries = Object.entries(story.flags || {});
   const flagSummary = flagEntries.length
@@ -816,7 +850,7 @@ export function buildMessages(state, input, pluginCaps = null, stageContext = nu
     }).join('，')
     : '暂无';
   const endingSummary = (world?.endings || []).length
-    ? world.endings.map(e => `${e.title}[${e.mode === 'any' ? '任一' : '全部'}:${(e.conditions || []).map(c => `${storyFlagLabel(c.flag)}${c.op}${c.value}`).join('、')}]`).join('；')
+    ? world.endings.map(e => `${e.title}${fork && e.description ? '（' + e.description + '）' : ''}[${e.mode === 'any' ? '任一' : '全部'}:${(e.conditions || []).map(c => `${storyFlagLabel(c.flag)}${c.op}${c.value}`).join('、')}]`).join('；')
     : '暂无';
   const { position: _pPos, depth: _pDepth, avatar: _pAv, portrait: _pPort, reference: _pRef, cover: _pCov, expressions: _pExp, actions: _pAct, modelOverrides: _pMo, ...cleanPlayer } = story.player || {};
   const playerInject = resolveAutoInjectionProfile(story.player, { usageRole: 'user', mode: story.mode || 'story', historyLength: recent.length });
@@ -830,9 +864,16 @@ export function buildMessages(state, input, pluginCaps = null, stageContext = nu
   ].join('\n');
   const system = `根据当前互动剧情生成下一轮舞台数据。${pluginSystemHooks ? `\n插件扩展指令：${pluginSystemHooks}` : ''}\n世界背景：${renderer.render(world.background)}\n角色：${JSON.stringify(cleanChars)}\n玩家当前扮演主角：${JSON.stringify(cleanPlayer)}\n自动人设锚定：主角=${playerInject.label}(深度${playerInject.depth})，角色=${castInject.label}(深度${castInject.depth})${takeover}\n当前时间线的角色记忆：${JSON.stringify(memories)}\n世界条目：${JSON.stringify(entries.filter(e => !hasMarker(afterCharacter(e) ? "worldInfoAfter" : "worldInfoBefore")))}\n当前场景：${story.scene}；章节：${story.chapter}；回合：${story.turn}；变量：${JSON.stringify(story.flags)}（可读名称：${flagSummary}）\n当前已有结局条件：${endingSummary}${stageDirectionHint}\n${speaker ? `本回合的 speaker 固定为 ${JSON.stringify(speaker)}。` : ''}${legacyFormat ? `\n${legacyFormat}` : ''}${pluginPostHooks ? `\n插件补充约束：${pluginPostHooks}` : ''}`;
   return composeDialogueMessages({
-    state, context, renderer, system, history: recent, user: input || '请自然继续推进剧情，保留玩家的行动空间。',
+    state, context, renderer, system: `${system}\n${SINGLE_LINE_DIRECTION}`, history: recent, user: input || '请自然继续推进剧情，保留玩家的行动空间。',
     markers, variables, trigger: input ? 'normal' : 'continue'
   });
+}
+
+const dialogueSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+
+export function firstDialogueSentence(text) {
+  const firstLine = text.trim().split(/\r?\n/, 1)[0];
+  return dialogueSentences.segment(firstLine)[Symbol.iterator]().next().value?.segment.trim() ?? '';
 }
 
 /**
@@ -840,44 +881,43 @@ export function buildMessages(state, input, pluginCaps = null, stageContext = nu
  * so Visual Novel dialogue streams cleanly word-by-word without flashing raw JSON.
  */
 export function extractPartialTurn(rawBuffer) {
-  const s = String(rawBuffer || '').replace(/^```(?:json)?\s*/i, '');
-  const extractStrField = (key) => {
-    const re = new RegExp(`"${key}"\\s*:\\s*"`);
-    const m = re.exec(s);
-    if (!m) return null;
-    let out = '';
-    let i = m.index + m[0].length;
-    while (i < s.length) {
-      const ch = s[i];
-      if (ch === '"') break;
-      if (ch === '\\') {
-        if (i + 1 >= s.length) break;
-        const next = s[i + 1];
-        if (next === 'n') { out += '\n'; i += 2; continue; }
-        if (next === 'r') { out += '\r'; i += 2; continue; }
-        if (next === 't') { out += '\t'; i += 2; continue; }
-        if (next === '"' || next === '\\' || next === '/') { out += next; i += 2; continue; }
-        if (next === 'u' && i + 5 < s.length) {
-          const hex = s.slice(i + 2, i + 6);
-          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-            out += String.fromCharCode(parseInt(hex, 16));
-            i += 6;
-            continue;
-          }
-        }
-        break;
-      }
-      out += ch;
-      i += 1;
+  const fields = { speaker:null, mood:null, action:null, text:null };
+  // Only paint strings on the top-level turn. Nested choices and memories can
+  // also contain "text", and a chunk may stop inside an escape or a surrogate.
+  const s = String(rawBuffer || '').slice(0, 65536).replace(/^\s*<think>[\s\S]*?<\/think>/i, '');
+  if (/^\s*<think>/i.test(s)) return fields;
+  const start = s.indexOf('{');
+  if (start < 0) return fields;
+  let depth = 1;
+  let key = '';
+  let readingKey = true;
+  for (let i = start + 1; i < s.length && depth; i++) {
+    const ch = s[i];
+    if (ch === '{' || ch === '[') { depth++; continue; }
+    if (ch === '}' || ch === ']') { depth--; continue; }
+    if (ch === ',' && depth === 1) { readingKey = true; key = ''; continue; }
+    if (ch !== '"') continue;
+    const from = ++i;
+    while (i < s.length && s[i] !== '"') {
+      if (s[i] === '\\') {
+        const end = i + (s[i + 1] === 'u' ? 6 : 2);
+        if (end > s.length) break;
+        i = end;
+      } else i++;
     }
-    return out;
-  };
-  return {
-    speaker: extractStrField('speaker'),
-    mood: extractStrField('mood'),
-    action: extractStrField('action'),
-    text: extractStrField('text')
-  };
+    if (depth !== 1) continue;
+    if (readingKey) {
+      key = s.slice(from, i);
+      readingKey = false;
+    } else if (Object.hasOwn(fields, key)) {
+      try {
+        const value = JSON.parse('"' + s.slice(from,i) + '"');
+        fields[key] = value.replace(/[\uD800-\uDBFF]$/, '');
+      } catch { /* Wait for a complete, valid string. */ }
+      key = '';
+    }
+  }
+  return fields;
 }
 
 const VALID_ENDING_OPS = new Set(['>=', '<=', '==', '>', '<']);
@@ -942,6 +982,23 @@ function parseNewEndings(rawList) {
   return out;
 }
 
+// Keep imported data strict. Only recover live model replies.
+export function parseStageTurn(raw, speaker = '旁白') {
+  const text = String(raw ?? '').trim().replace(/^<think>[\s\S]*?<\/think>\s*/i, '');
+  if (/^<think>/i.test(text)) fail('AI 仅返回了推理过程，没有可显示的台词。');
+  try { return parseTurn(text); } catch (error) {
+    const start = text.indexOf('{');
+    if (start >= 0) {
+      const end = text.lastIndexOf('}');
+      if (end > start) return parseTurn(text.slice(start, end + 1));
+      throw error;
+    }
+    if (!text || /^(?:\[|<|~~~|null$|true$|false$|\x60\x60\x60)/i.test(text)) throw error;
+    const line = text.match(/^([^：:\n]{1,24})[：:]\s*([\s\S]+)$/);
+    return parseTurn(JSON.stringify({ speaker: line?.[1].trim() || speaker, text: line?.[2] || text }));
+  }
+}
+
 export function parseTurn(raw) {
   let data;
   try { data = JSON.parse(raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim()); } catch { fail('AI 返回的剧情不是有效 JSON，请重试或更换支持 JSON 的模型。'); }
@@ -972,6 +1029,7 @@ export function parseTurn(raw) {
     memory: typeof data.memory === 'string' ? data.memory.slice(0, 2000) : null,
     branchImpact: ['minor', 'major'].includes(data.branchImpact) ? data.branchImpact : '',
     rejoinCanonNodeId: typeof data.rejoinCanonNodeId === 'string' ? data.rejoinCanonNodeId.trim().slice(0, 120) : '',
+    decisionPoint: data.decisionPoint === true,
     independentEnding: indEnd
   };
 }
@@ -1058,17 +1116,21 @@ export function demoTurn(state, input) {
         && !wantsEnding
         && isValidStoryFlagKey(rawDynKey)
         && !resolveStoryFlagKey(state.world?.initialFlags || {}, rawDynKey);
-      const choiceOneDelta = canCreateDynamic ? { ...primaryDelta, [rawDynKey]: 1 } : primaryDelta;
+      const routeTitle = `分支结局 · ${fork.name || '改写命运'}`;
+      const route = state.world.endings.find(e => e.source === 'ai' && e.title === routeTitle);
+      const routeFlag = route?.conditions[0]?.flag;
+      const choiceOneDelta = canCreateDynamic ? { [rawDynKey]: 1 } : {};
       return {
         speaker: sp,
         text: wantsEnding
           ? `${ctx.actor ? `${ctx.actor.name}握紧了${name}的手，笑着望向前方的夕阳：` : ''}「和${name}一起做出的决定，让我们迎来了只属于彼此的终点。」`
           : `这一决定掀起了无法忽视的波澜，原作的轨迹已被改写。${ctx.actor ? `${ctx.actor.name}神情认真地看向${name}，` : ''}对话彻底沿着新的命运展开：「${input || fork.instruction}」。`,
+        decisionPoint: state.story.turn === 0,
         choices: wantsEnding ? [] : [
           { text: '坚持自己的选择，继续走这条新路线。', delta: choiceOneDelta },
           { text: '进一步追问眼前的真相。', delta: altDelta }
         ],
-        delta: {},
+        delta: routeFlag && wantsEnding ? { [routeFlag]: 1 } : {},
         ...(canCreateDynamic ? {
           newFlags: [{
             key: rawDynKey,
@@ -1092,7 +1154,7 @@ export function demoTurn(state, input) {
         rejoinCanonNodeId: '',
         ...(wantsEnding ? {
           independentEnding: {
-            title: `独立结局 · ${fork.name || '新的命运'}`,
+            title: routeTitle,
             description: `在「${fork.name || '独立分支'}」中，${name}亲手改写了故事的终点。`
           }
         } : {})
@@ -1305,12 +1367,57 @@ export function applyDynamicStoryRules(state, result, choiceDelta = {}) {
   return { addedFlags, addedEndings, normalizedChoiceDelta, normalizedResultDelta };
 }
 
+// A memory summary can take a second network round trip. Keep the playable
+// turn provisional until it finishes, so cancelling never commits half a turn.
+export async function commitTurnWithMemory(state, result, input, choiceDelta, summarize, signal) {
+  const current = state.story;
+  signal.throwIfAborted();
+  const draft = {
+    ...state,
+    story: {
+      ...current, flags: { ...current.flags }, history: [...current.history], checkpoints: [...current.checkpoints],
+      ...(current.fork && { fork: { ...current.fork } }), roleLongMemories: clone(current.roleLongMemories || {})
+    },
+    world: { ...state.world, initialFlags: { ...state.world.initialFlags }, endings: [...state.world.endings] },
+    unlockedEndings: [...state.unlockedEndings]
+  };
+  const actor = turnCharacter(state, input);
+  const ending = commitTurn(draft, result, input, choiceDelta);
+  await summarize(stageMemoryRecord(draft.story, actor, true), draft, actor);
+  signal.throwIfAborted();
+  if (state.story !== current) return null;
+  Object.assign(current, draft.story);
+  state.world.initialFlags = draft.world.initialFlags;
+  state.world.endings = draft.world.endings;
+  state.unlockedEndings = draft.unlockedEndings;
+  return ending;
+}
+
 export function commitTurn(state, result, input, choiceDelta = {}) {
   const story = state.story;
   const actor = turnCharacter(state, input);
-  const { checkpoints, ...snapshot } = story;
-  story.checkpoints.push(clone(snapshot));
-  if (story.checkpoints.length > 100) story.checkpoints.shift();
+  pushStageCheckpoint(story);
+  const fork = story.mode === 'hijack' && story.fork;
+  const wasMajor = fork && fork.impactLevel === 'major';
+  let endingCandidate;
+  if (fork) {
+    const explicitReturn = result.branchImpact === 'minor' && fork.resumeNodeId
+      && [fork.resumeNodeId, 'resume'].includes(result.rejoinCanonNodeId);
+    const major = result.branchImpact === 'major' || (wasMajor && !explicitReturn);
+    const title = result.independentEnding?.title;
+    if (major && wasMajor && !result.decisionPoint && title) {
+      endingCandidate = state.world.endings.find(e => e.title === title);
+    }
+    const options = [...new Map((result.choices || []).map(c => [c.text.trim(), c])).values()];
+    const decision = major && result.decisionPoint === true && options.length >= 2 && story.lastDecisionTurn !== story.turn;
+    if (decision) story.lastDecisionTurn = story.turn + 1;
+    const resume = !major && fork.resumeNodeId && (story.turn >= 1 || result.rejoinCanonNodeId);
+    fork.pendingRejoinNodeId = resume ? fork.resumeNodeId : '';
+    result = { ...result, branchImpact: major ? 'major' : 'minor',
+      decisionPoint: decision, choices: decision ? options.slice(0, 2) : [],
+      rejoinCanonNodeId: fork.pendingRejoinNodeId, independentEnding: null,
+      newEndings: major ? result.newEndings : [] };
+  }
   const dyn = applyDynamicStoryRules(state, result, choiceDelta);
   story.lastDynamicChanges = { addedFlags: dyn.addedFlags, addedEndings: dyn.addedEndings };
   story.flags = applyDelta(applyDelta(story.flags, dyn.normalizedChoiceDelta), dyn.normalizedResultDelta);
@@ -1318,8 +1425,8 @@ export function commitTurn(state, result, input, choiceDelta = {}) {
   const { memory, ...turn } = result;
   const memoryAudience = turnMemoryAudience(story, actor, input);
   const scope = memoryAudience ? { memoryAudience } : {};
-  story.history.push({ role: 'user', content: input || '继续剧情', at, ...scope },
-    { role: 'assistant', content: JSON.stringify(turn), at, ...scope });
+  story.history.push({ role: 'user', content: input || '继续剧情', at, ...(!input ? { autoContinue: true } : {}), ...scope },
+    { role: 'assistant', content: JSON.stringify(turn), at, ...scope, timelineAnchor: story.authoredNodeId || story.nodeId || '' });
   story.turn += 1;
   story.line = { speaker: result.speaker, text: result.text, mood: result.mood, action: result.action || '' };
   story.scene = result.scene || story.scene;
@@ -1330,24 +1437,18 @@ export function commitTurn(state, result, input, choiceDelta = {}) {
       story.fork.impactLevel = 'major';
       story.fork.status = 'diverged';
       story.fork.pendingRejoinNodeId = '';
-    } else if (result.branchImpact === 'minor' && story.fork.impactLevel !== 'major') {
+    } else if (result.branchImpact === 'minor') {
       story.fork.impactLevel = 'minor';
-      story.fork.status = 'converging';
+      story.fork.status = story.fork.resumeNodeId ? 'converging' : 'active';
     }
   }
   recordTurnMemories(story, state.characters, result, actor);
   if (memory && state.settings.dialogueMemory?.enabled !== false && (!state.settings.dialogueMemory?.strategy || state.settings.dialogueMemory.strategy === 'inline')) {
     stageMemoryRecord(story, actor, true).memory = memory;
   }
-  const ruleEnding = story.mode === 'chat' ? null : checkEnding(state.world, story.flags);
-  const indEnding = story.mode === 'hijack' && result.independentEnding?.title
-    ? {
-        id: `fork-end-${story.timelineId || story.id || Date.now()}`,
-        title: result.independentEnding.title,
-        description: result.independentEnding.description || ''
-      }
-    : null;
-  const ending = ruleEnding || indEnding;
+  const ending = story.mode === 'chat' ? null
+    : story.mode === 'hijack' ? checkEnding({ endings: endingCandidate ? [endingCandidate] : [] }, story.flags)
+    : checkEnding(state.world, story.flags);
   if (ending) {
     story.endingId = ending.id;
     story.endingTitle = ending.title;
@@ -1447,6 +1548,7 @@ export function buildStoryHistoryEntries(story) {
   for (let i = 0; i < history.length; i++) {
     const m = history[i];
     if (m.role === 'user') {
+      if (m.autoContinue) continue;
       entries.push({
         kind: 'user',
         speaker: story.player?.name || '旅人',
@@ -1493,19 +1595,23 @@ export function makeSave(state, label, meta = {}) {
   const pluginSubWorlds = (stage?.pluginSubWorlds ?? pluginCaps.subWorlds).filter(book => subWorldMatchesMainWorld(book, state.world));
   const game = stageTimelineSource(state, state.games?.[state.story?.gameId], 'game');
   const proj = stageTimelineSource(state, (state.stories || []).find(p => p.id === state.story?.storyProjectId), 'story');
+  const story = trimStageCheckpointsForSave(state.story);
   let timelineState;
   if (game) {
-    const timelines = clone(game.timelines || []);
-    if (state.story.mode === 'hijack' && state.story.timelineId) {
-      const idx = timelines.findIndex(t => t.id === state.story.timelineId);
-      const entry = {
-        id: state.story.timelineId,
-        name: state.story.fork?.name || label || 'AI 对话分支',
-        nodeId: state.story.fork?.sourceNodeId || state.story.nodeId || '',
-        story: clone(state.story)
-      };
-      if (idx >= 0) timelines[idx] = entry;
-      else timelines.push(entry);
+    // Build each bounded branch once. IndexedDB preserves the shared active
+    // story reference, and restoring a save clones the live stage separately.
+    const activeId = story.mode === 'hijack' && story.timelineId;
+    const timelines = (game.timelines || []).map(({story: archived, ...meta}) => ({
+      ...clone(meta),
+      ...(meta.id === activeId ? {story} : archived && {story:trimStageCheckpointsForSave(archived)})
+    }));
+    if (activeId && !timelines.some(t => t.id === activeId)) {
+      timelines.push({
+        id: activeId,
+        name: story.fork?.name || label || 'AI 对话分支',
+        nodeId: story.fork?.sourceNodeId || story.nodeId || '',
+        story
+      });
     }
     timelineState = {
       kind: 'game',
@@ -1535,7 +1641,7 @@ export function makeSave(state, label, meta = {}) {
     ...(meta.turningKey ? { turningKey: meta.turningKey } : {}),
     ...(game?.manifest && game.graph && { package: { title: game.manifest.title, key: savedPackageKey(game) } }),
     ...(timelineState && { timelineState }),
-    story: clone(state.story), world: clone(state.world), worldUnits: clone(state.world.factions || state.worldUnits || []),
+    story, world: clone(state.world), worldUnits: clone(state.world.factions || state.worldUnits || []),
     characters: clone(state.characters), subWorlds: clone(subWorlds), pluginSubWorlds: clone(pluginSubWorlds),
     presentation: {
       theme: clone(state.theme), audio: clone(state.settings.audio), render: clone(state.settings.render),

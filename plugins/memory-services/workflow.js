@@ -1,4 +1,5 @@
 import { layoutWorkflowNodes, normalizeWorkflowEdgeLabel } from '../../src/workflow-layout.js';
+import { signalWithTimeout } from '../../src/request-signal.js';
 
 export const EMBEDDINGS_PATH = 'memory-services/embeddings';
 export const DECISION_PATH = 'memory-services/decision';
@@ -173,6 +174,7 @@ export function compileMemoryWorkflow(workflow, outputId, { stage = false } = {}
 }
 
 export function validateMemoryConnection(config) {
+  if (config.localLexical === true) return config;
   let url;
   try { url = new URL(config.baseUrl); } catch { throw new Error('请输入有效的 API 地址'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -208,6 +210,26 @@ function rankResults({ queryVector, entries }, topK) {
 
 const memoryText = results => [...results].sort((a, b) => a.index - b.index).map(entry => entry.text).join('\n');
 
+// Hash single characters and adjacent pairs to support Chinese without a dictionary.
+export function embedTexts(api, config, input, signal) {
+  if (config.localLexical !== true) return api(EMBEDDINGS_PATH, { config, input }, signal);
+  signal?.throwIfAborted();
+  const vectors = input.map(text => {
+    const bins = new Array(1024).fill(0);
+    let prev = 0;
+    for (const c of text.normalize('NFKC').toLowerCase()) {
+      if (!/[\p{L}\p{N}]/u.test(c)) { prev = 0; continue; }
+      const n = c.codePointAt(0);
+      bins[n % 1024]++;
+      if (prev) bins[(prev * 131 + n) % 1024] += 2;
+      prev = n;
+    }
+    if (!bins.some(Boolean)) bins[0] = 1;
+    return bins;
+  });
+  return { model: 'local-lexical-v1', vectors };
+}
+
 export function createVectorRecall(api) {
   const cache = new Map();
   let revision = 0;
@@ -216,10 +238,10 @@ export function createVectorRecall(api) {
     const search = query.trim().slice(0, 1800);
     if (!texts.length || !search) return undefined;
     const started = revision;
-    const timeout = AbortSignal.timeout(Math.min(120, Math.max(5, Number(config.timeoutSeconds) || 15)) * 1000);
-    const activeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const key = JSON.stringify([scope, config.baseUrl, config.model]);
-    const { vectors: [queryValues], model } = await api(EMBEDDINGS_PATH, { config, input: [search] }, activeSignal);
+    const timeoutMs = Math.min(120, Math.max(5, Number(config.timeoutSeconds) || 15)) * 1000;
+    const activeSignal = signalWithTimeout(signal, timeoutMs);
+    const key = JSON.stringify([scope, config.baseUrl, config.model, !!config.localLexical]);
+    const { vectors: [queryValues], model } = await embedTexts(api, config, [search], activeSignal);
     const queryVector = unitVector(queryValues);
     const previous = cache.get(key);
     const known = previous?.model === model && previous.dimensions === queryVector.length ? previous.entries : new Map();
@@ -227,7 +249,7 @@ export function createVectorRecall(api) {
     const current = new Map();
     for (let offset = 0; offset < pending.length; offset += 16) {
       const input = pending.slice(offset, offset + 16);
-      const response = await api(EMBEDDINGS_PATH, { config, input }, activeSignal);
+      const response = await embedTexts(api, config, input, activeSignal);
       if (response.model !== model || response.vectors.some(vector => vector.length !== queryVector.length)) {
         cache.delete(key);
         throw new Error('向量 API 在一次召回中返回了不同模型或维度');

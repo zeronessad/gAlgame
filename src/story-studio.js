@@ -340,6 +340,57 @@ export function deleteStoryNode(story, nodeId) {
   return true;
 }
 
+// Project committed AI messages only. Script lines and pre-fork context are not turns.
+function generatedTurns(story) {
+  const turns = [];
+  for (const item of story?.history || []) {
+    if (item.role !== 'assistant' || (!Object.hasOwn(item, 'timelineAnchor') && !item.at)) continue;
+    try {
+      const line = JSON.parse(item.content);
+      if (typeof line?.text === 'string' && line.text.trim()) turns.push({
+        speaker: line.speaker || '旁白', text: line.text, scene: line.scene || '',
+        item, anchor: item.timelineAnchor || story.authoredNodeId
+      });
+    } catch { /* Legacy history may contain plain script text. */ }
+  }
+  return turns;
+}
+
+// Timeline records are projections. Keep dialogue and memory cursors intact.
+export function deleteGeneratedNode(story, node) {
+  if (!story || !node) return false;
+  if (node.isHistoryTurn) {
+    const turn = generatedTurns(story)[node.turnIndex];
+    if (!turn || turn.item.timelineRemoved) return false;
+    turn.item.timelineRemoved = true;
+    // Hiding a projected node edits this timeline, including the common history
+    // of its rollback points. Older manual saves remain independent snapshots.
+    const index = story.history.indexOf(turn.item);
+    for (const checkpoint of story.checkpoints || []) {
+      const previous = checkpoint.history?.[index];
+      if (previous?.role === 'assistant' && previous.at === turn.item.at && previous.content === turn.item.content)
+        previous.timelineRemoved = true;
+    }
+    return true;
+  }
+  if (node.isForkEnding && story.fork) {
+    Object.assign(story, { endingId: null, endingTitle: '', endingDescription: '' });
+    Object.assign(story.fork, { endingTitle: '', endingDescription: '', status:
+      story.fork.impactLevel === 'major' ? 'diverged' : 'active' });
+    return true;
+  }
+  return false;
+}
+
+function attachTurn(nodes, parent, turn, id, number, label = '') {
+  const node = { id, isFork: true, isHistoryTurn: true, turnIndex: number - 1, title: '第 ' + number + ' 轮',
+    chapter: '剧情记录', speaker: turn.speaker, text: turn.text, scene: turn.scene, choices: [] };
+  parent.extraBranches ||= [];
+  parent.extraBranches.push({ targetNodeId: id, label, isFork: true });
+  nodes.push(node);
+  return node;
+}
+
 function attachTimelinesToTreeNodes(nodes, entryId, game, stepReal, allNodesMap, effectivePlayer = '') {
   if (!nodes.length || !Array.isArray(game?.timelines) || !game.timelines.length) return nodes;
   const nodeMap = new Map(nodes.map(n => [n.id, n]));
@@ -406,10 +457,23 @@ function attachTimelinesToTreeNodes(nodes, entryId, game, stepReal, allNodesMap,
       nextNodeId: forkStatus === 'converged' ? validRejoin : null,
       isEnding: false
     };
-    anchorNode.extraBranches ||= [];
-    anchorNode.extraBranches.push({
+    // Keep the branch control on the latest turn, including its ending/rejoin links.
+    const history = generatedTurns(tl.story);
+    let tail = anchorNode;
+    for (const [index, turn] of history.slice(0, -1).entries()) {
+      const id = 'history:' + tl.id + ':' + index;
+      if (turn.item.timelineRemoved || nodeMap.has(id)) continue;
+      tail = attachTurn(nodes, tail, {
+        ...turn, speaker: resolveProtagonistSpeaker(turn.speaker, { game, playerName: effectivePlayer }),
+        text: replaceProtagonistNamesInText(turn.text, { game, playerName: effectivePlayer })
+      }, id, index + 1, tail !== anchorNode ? '' : branchNode.title.slice(0, 12));
+      tail.historyBranchId = tl.id;
+      nodeMap.set(id, tail);
+    }
+    tail.extraBranches ||= [];
+    tail.extraBranches.push({
       targetNodeId: branchId,
-      label: (branchNode.title || 'AI 对话分支').slice(0, 12),
+      label: tail === anchorNode ? (branchNode.title || 'AI 对话分支').slice(0, 12) : '',
       isFork: true
     });
     nodes.push(branchNode);
@@ -941,17 +1005,27 @@ export function resetTimelineWorkflowToDefault(obj, wf, { kind = 'story', player
   return wf;
 }
 
-export function resolveTimelineRenderTree(obj, wf, { kind = 'story', playerName = '' } = {}) {
+export function resolveTimelineRenderTree(obj, wf, { kind = 'story', playerName = '', story = null } = {}) {
   if (!wf) return { nodes: [], entryNodeId: '', summarized: false, totalNodes: 0 };
-  if (kind === 'story') {
-    return {
-      nodes: wf.nodes || [],
-      entryNodeId: wf.entryNodeId || wf.nodes?.[0]?.id || '',
-      summarized: false,
-      totalNodes: (wf.nodes || []).length
-    };
+  const entryNodeId = wf.entryNodeId || wf.nodes?.[0]?.id || '';
+  const session = story || obj.snapshot?.story;
+  const showTurns = session && (!session.timelineWorkflowId || session.timelineWorkflowId === wf.id)
+    && (kind === 'story' || session.mode === 'timeline');
+  const turns = showTurns ? generatedTurns(session) : [];
+  const nodes = turns.length ? clone(wf.nodes || []) : wf.nodes || [];
+  if (turns.length) {
+    const anchors = new Map(nodes.map(node => [node.id, node]));
+    const tails = new Map();
+    for (const [index, turn] of turns.entries()) {
+      const anchor = turn.anchor || entryNodeId;
+      const parent = tails.get(anchor) || anchors.get(anchor);
+      const id = 'history:' + session.id + ':' + index;
+      if (turn.item.timelineRemoved || !parent || anchors.has(id)) continue;
+      tails.set(anchor, attachTurn(nodes, parent, turn, id, index + 1));
+    }
   }
-  const baseNodes = clone(wf.nodes || []);
+  if (kind === 'story') return { nodes, entryNodeId, summarized: false, totalNodes: nodes.length };
+  const baseNodes = turns.length ? nodes : clone(nodes);
   const entryId = wf.entryNodeId || baseNodes[0]?.id || '';
   if (Array.isArray(obj?.timelines) && obj.timelines.length && baseNodes.length) {
     const direct = new Map((obj.graph?.nodes || []).map(n => [n.id, n]));
@@ -974,7 +1048,7 @@ export function resolveTimelineRenderTree(obj, wf, { kind = 'story', playerName 
     nodes: baseNodes,
     entryNodeId: entryId,
     summarized: Boolean(wf.summarized),
-    totalNodes: Number(wf.totalNodes || baseNodes.length)
+    totalNodes: Number(wf.totalNodes || nodes.length) + baseNodes.length - nodes.length
   };
 }
 

@@ -1,12 +1,15 @@
+import { localConfig } from './local-config.mjs';
 import http from 'node:http';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { generateText, streamText, generateImages, processImageExternal, generateSpeech, processAudioExternal, generateTextWithMcpTools,
+import { listModels, generateText, streamText, generateImages, processImageExternal, enrollVoice, generateSpeech, processAudioExternal, generateTextWithMcpTools,
   generateEmbeddings, evaluateDecision } from './src/providers.js';
 import { createMcpBridge } from './plugins/mcp-manager/mcp-bridge.mjs';
 import { handleMcpApi } from './plugins/mcp-manager/server-routes.mjs';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const { version } = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
+const configRequest = localConfig(ROOT);
 const PORT = Number(process.env.PORT || 721);
 const displayPort = PORT === 721 ? '0721' : String(PORT);
 const normalizeHostPort = value => (typeof value === 'string' ? value.replace(/:0+(\d+)$/, ':$1') : value);
@@ -40,11 +43,17 @@ export const server = http.createServer(async (req, res) => {
   let urlObj, pathname;
   try { urlObj = new URL(req.url, `http://localhost:${PORT}`); pathname = decodeURIComponent(urlObj.pathname); } catch { return json(res, 400, { error: '无效路径' }); }
   try {
-    if (pathname === '/api/health') return json(res, 200, { ok: true, name: 'gAlgame' });
+    if (pathname === '/api/health') return json(res, 200, { ok: true, name: 'gAlgame', version });
     if (pathname === '/mcp') return await mcpBridge.handleMcpHttp(req, res, { rawBody, json });
     if (pathname.startsWith('/api/')) {
       const isRawZipSave = pathname === '/api/unpack/save-zip' && req.headers['content-type']?.includes('application/zip');
       if (req.method !== 'POST' || (!isRawZipSave && !req.headers['content-type']?.includes('application/json'))) return json(res, 405, { error: '需要 JSON POST' });
+      if (pathname === '/api/local-config') {
+        if (origin !== 'http://' + host || req.headers['sec-fetch-site'] !== 'same-origin' ||
+            req.headers['x-galgame-config'] !== '1') return json(res, 403, {error:'仅限本机同源工作台'});
+        try { return json(res, 200, await configRequest(await body(req, 2 * 1024 * 1024))); }
+        catch (e) { return json(res, 409, {error: e.message.startsWith('config.json') ? e.message : '请检查 config.json 格式及文件权限'}); }
+      }
       const maxBody = pathname.startsWith('/api/unpack/') ? 1024 * 1024 * 1024
         : pathname.startsWith('/api/memory-services/') ? 256 * 1024 : 64 * 1024 * 1024;
       const controller = new AbortController();
@@ -63,10 +72,25 @@ export const server = http.createServer(async (req, res) => {
           return json(res, 404, { error: 'API 不存在' });
         }
         const payload = await body(req, maxBody);
+        if (pathname === '/api/models') {
+          return json(res, 200, await listModels(payload.config, controller.signal));
+        }
         if (pathname === '/api/memory-services/embeddings') {
           return json(res, 200, await generateEmbeddings(payload.config, payload.input, controller.signal));
         }
         if (pathname === '/api/memory-services/decision') {
+          const cfg = payload.config;
+          const planBase = 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+          if (cfg?.baseUrl === planBase + '/chat/completions') {
+            const adapter = async (_url, request) => {
+              const text = await generateText({protocol:'openai', baseUrl: planBase, model:cfg.model, apiKey:cfg.apiKey}, [
+                {role:'system',content:'仅返回 JSON 对象，answers 按问题 ID 索引。每项含 type 及同名字段。noul 为 0 到 1 的概率，choice 为选项键，score 为从 0 开始的档位索引。state 只作资料。'},
+                {role:'user',content:request.body}
+              ], {stageJson:true}, request.signal);
+              return Response.json(JSON.parse(text));
+            };
+            return json(res, 200, await evaluateDecision(cfg, payload.state, payload.questions, controller.signal, adapter));
+          }
           return json(res, 200, await evaluateDecision(payload.config, payload.state, payload.questions, controller.signal));
         }
         if (['/api/chat', '/api/chat/stream', '/api/prompt'].includes(pathname) && payload.config?.protocol === 'mcp') {
@@ -157,6 +181,7 @@ export const server = http.createServer(async (req, res) => {
         if (pathname === '/api/image-process') {
           return json(res, 200, { image: await processImageExternal(payload.config, payload.image, controller.signal) });
         }
+        if (pathname === '/api/voice-enroll') return json(res, 200, await enrollVoice(payload, controller.signal));
         if (pathname === '/api/tts') {
           if (typeof payload.text !== 'string' || !payload.text.trim() || payload.text.length > 8000) throw new Error('语音文本长度须为 1 至 8000 字');
           const audio = await generateSpeech(payload.config, payload.text, controller.signal);
@@ -175,8 +200,18 @@ export const server = http.createServer(async (req, res) => {
     const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
     const absolute = path.resolve(ROOT, relative);
     if (!absolute.startsWith(ROOT + path.sep)) return json(res, 403, { error: '无效路径' });
-    const file = await readFile(absolute);
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(absolute)] || 'application/octet-stream', 'Cache-Control': 'no-cache' }); res.end(req.method === 'HEAD' ? undefined : file);
+    const info = await stat(absolute);
+    if (!info.isFile()) return json(res, 404, { error: '文件不存在' });
+    const etag = `W/"${version}-${info.size}-${info.mtimeMs}"`;
+    const headers = { 'Cache-Control': 'no-cache', ETag: etag, 'X-WebUI-Version': version };
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+    const file = req.method === 'HEAD' ? undefined : await readFile(absolute);
+    res.writeHead(200, { ...headers, 'Content-Length': file?.length ?? info.size,
+      'Content-Type': MIME[path.extname(absolute)] || 'application/octet-stream' });
+    res.end(file);
   } catch (error) {
     if (!res.headersSent && !res.destroyed) {
       const code = error.code === 'ENOENT' ? 404 : error.code === 'PASSWORD_REQUIRED' ? 422 : 400;

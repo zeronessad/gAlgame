@@ -1,7 +1,8 @@
-import { cleanWorkspace, initialState } from './engine.js';
+import { captureConfig, restoreConfig, connectionStore, desktopConfig } from './local-config.js';
+import { initialState, SCHEMA } from './engine.js';
 import { scrubImagePresetSecrets, scrubImageWorkflowSecrets } from './image-workflow.js';
 import { scrubTtsPresetSecrets, scrubTtsWorkflowSecrets } from './tts-workflow.js';
-import { scrubSavedModelKeys } from './story-save.js';
+import { activeStageTimeline, scrubSavedModelKeys } from './story-save.js';
 
 const open = () => new Promise((resolve, reject) => {
   const name = new URLSearchParams(location.search).has('qa') ? 'yume-studio-qa' : 'yume-studio';
@@ -10,14 +11,24 @@ const open = () => new Promise((resolve, reject) => {
     for (const name of ['data', 'mediaStore', 'fontStore']) if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
     if (!event.oldVersion || event.oldVersion >= 3) return;
 
-    // Remove the prior workspace and its blobs atomically, once per origin.
+    // Upgrading the database never resets a player's library or media. Older
+    // revisions of our schema just need defaults for fields added since then.
     const data = req.transaction.objectStore('data');
-    const media = req.transaction.objectStore('mediaStore');
     const previous = data.get('state');
     previous.onsuccess = () => {
-      data.clear();
-      media.clear();
-      data.put(cleanWorkspace(previous.result), 'state');
+      const old = previous.result;
+      if (!old) return;
+      if (old.schema !== SCHEMA) {
+        data.put(old, 'legacy-state-v' + event.oldVersion);
+        return;
+      }
+      const defaults = initialState();
+      data.put({
+        ...defaults, ...old,
+        story: { ...defaults.story, ...old.story },
+        settings: { ...defaults.settings, ...old.settings },
+        theme: { ...defaults.theme, ...old.theme }
+      }, 'state');
     };
   };
   req.onblocked = () => {
@@ -31,25 +42,111 @@ const open = () => new Promise((resolve, reject) => {
   req.onerror = () => reject(req.error);
 });
 const db = await open();
+const desktop = !window.AndroidBridge && ['localhost','127.0.0.1'].includes(location.hostname)
+  && !new URLSearchParams(location.search).has('qa');
+const connections = desktop ? connectionStore(desktopConfig) : null;
 let revision;
+let savedStageKey = '';
 let writeQueue = Promise.resolve();
 
 export async function load() {
-  const saved = await new Promise((resolve, reject) => {
+  const {saved, config} = await new Promise((resolve, reject) => {
     const tx = db.transaction('data');
     const data = tx.objectStore('data');
     const state = data.get('state');
+    const playback = data.get('playback');
+    const config = !desktop && data.get('config.json');
     const storedRevision = data.get('revision');
     tx.oncomplete = () => {
       revision ??= storedRevision.result || '';
-      resolve(state.result);
+      if (state.result) restorePlayback(state.result, playback.result);
+      savedStageKey = stageKey(state.result);
+      resolve({saved:state.result,config:config?.result});
     };
     tx.onabort = () => reject(tx.error || new Error('本地存储读取失败'));
   });
-  return saved?.schema === 'yume/1' ? scrubSavedModelKeys(saved) : initialState();
+  if (saved && saved.schema !== SCHEMA) throw new Error('无法识别旧工作区版本，已保留原始数据。请先备份再迁移。');
+  const state = saved ? scrubSavedModelKeys(saved) : initialState();
+  if (config) restoreConfig(state.settings,config,state);
+  if (connections) {
+    try { await connections.load(state.settings,state); }
+    catch (error) {
+      window.alert('本地模型配置未加载，本次不会覆盖 config.json。请检查配置并刷新。');
+    }
+  }
+  return state;
 }
+function stageKey(state) {
+  const story = state?.story;
+  if (story?.mode !== 'script' || !state.games?.[story.gameId]) return '';
+  return JSON.stringify([story.gameId, story.id, story.loadedSaveId, activeStageTimeline(state)?.saveId]);
+}
+
+function restorePlayback(state, progress) {
+  if (!progress?.key || progress.key !== stageKey(state) || progress.revision !== revision) return;
+  const target = activeStageTimeline(state) || state.games[state.story.gameId];
+  const replay = progress.story?.sourceReplay;
+  if (!Array.isArray(replay?.path) || replay.nodeId !== replay.path.at(-1)) return;
+  Object.assign(state.story, progress.story);
+  target.replay = replay;
+  target.replayHistory = progress.history.map(({ pathLength, ...cursor }) =>
+    ({ ...cursor, path: replay.path.slice(0, pathLength) }));
+  target.exploredNodeIds = progress.exploredNodeIds;
+  state.unlockedEndings = progress.unlockedEndings;
+}
+
+function queueWrite(commit, removeGameMedia = [], afterCommit) {
+  const write = writeQueue.then(() => new Promise((resolve, reject) => {
+    const stores = removeGameMedia.length ? ['data', 'mediaStore'] : ['data'];
+    const tx = db.transaction(stores, 'readwrite');
+    const data = tx.objectStore('data');
+    const nextRevision = crypto.randomUUID();
+    let failure;
+    const request = data.get('revision');
+    request.onsuccess = () => {
+      try {
+        if (revision != null && revision !== (request.result || '')) {
+          throw Object.assign(new Error('其他标签页已更新工作区，本次修改未写入。重新载入此页面可读取最新状态。'), { code: 'WORKSPACE_CONFLICT' });
+        }
+        commit(data, nextRevision);
+        data.put(nextRevision, 'revision');
+        for (const id of removeGameMedia) deleteGameMediaRange(tx.objectStore('mediaStore'), id);
+      } catch (error) {
+        failure = error;
+        tx.abort();
+      }
+    };
+    tx.oncomplete = () => { revision = nextRevision; resolve(); };
+    tx.onabort = () => reject(failure || tx.error || new Error('本地存储写入失败'));
+  })).then(afterCommit);
+  writeQueue = write.catch(() => {});
+  return write;
+}
+
+// An ordinary line changes only the replay cursor and its visible projection.
+// Keep one replaceable record, atomically folded into the next full save. The
+// previous cursors share path prefixes, so store their lengths, not 30 copies.
+export function persistPlayback(state) {
+  const key = stageKey(state);
+  if (!key || key !== savedStageKey) return persist(state);
+  const { story } = state;
+  const target = activeStageTimeline(state) || state.games[story.gameId];
+  const replay = story.sourceReplay;
+  if (!replay || replay !== target.replay) return persist(state);
+  const history = (target.replayHistory || []).slice(-30).map(({ path, ...cursor }) => ({ ...cursor, pathLength:path.length }));
+  const progress = scrubSavedModelKeys(structuredClone({
+    key, history, exploredNodeIds:target.exploredNodeIds, unlockedEndings:state.unlockedEndings,
+    story: Object.fromEntries(['nodeId','chapter','scene','flags','turn','line','choices','sourceStage','sourceReplay','endingId','scriptFinished']
+      .map(field => [field, story[field]]))
+  }));
+  return queueWrite((data, nextRevision) => {
+    if (savedStageKey !== key) throw new Error('舞台已切换，无法写入旧进度');
+    data.put({ ...progress, revision:nextRevision }, 'playback');
+  }, [], () => ({ workspaceSaved:true, playbackOnly:true, configError:null }));
+}
+
 export function persist(state, { removeGameMedia = [] } = {}) {
-  // API keys and MCP tokens live only in this browser tab's memory and never enter IndexedDB or exports.
+  const config = captureConfig(state.settings,state);
   const clean = structuredClone(state);
   for (const service of ['llm', 'image', 'tts', 'memoryLlm']) if (clean.settings?.[service]) clean.settings[service].apiKey = '';
   for (const service of ['vector', 'decision']) {
@@ -86,32 +183,22 @@ export function persist(state, { removeGameMedia = [] } = {}) {
     }
   }
   scrubSavedModelKeys(clean);
-  const write = writeQueue.then(() => new Promise((resolve, reject) => {
-    const stores = removeGameMedia.length ? ['data', 'mediaStore'] : ['data'];
-    const tx = db.transaction(stores, 'readwrite');
-    const data = tx.objectStore('data');
-    const nextRevision = crypto.randomUUID();
-    let conflict;
-    // The read and the write run in the same IndexedDB transaction, including across tabs.
-    const request = data.get('revision');
-    request.onsuccess = () => {
-      const storedRevision = request.result || '';
-      if (revision != null && revision !== storedRevision) {
-        conflict = new Error('其他标签页已更新工作区，本次修改未写入。重新载入此页面可读取最新状态。');
-        conflict.code = 'WORKSPACE_CONFLICT';
-        tx.abort();
-        return;
-      }
-      data.put(clean, 'state');
-      data.put(nextRevision, 'revision');
-      for (const id of removeGameMedia) deleteGameMediaRange(tx.objectStore('mediaStore'), id);
-    };
-    tx.oncomplete = () => { revision = nextRevision; resolve(); };
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(conflict || tx.error || new Error('本地存储写入失败'));
-  }));
-  writeQueue = write.catch(() => {});
-  return write;
+  return queueWrite(data => {
+    if (!desktop) data.put(config, 'config.json');
+    data.put(clean, 'state');
+    data.delete('playback');
+  }, removeGameMedia, async () => {
+    savedStageKey = stageKey(clean);
+    // A rejected workspace write means it is safe for the caller to roll back
+    // in-memory saves and remove newly imported media. A later configuration
+    // conflict is a separate outcome and must never trigger that rollback.
+    try {
+      await connections?.save(config);
+      return { workspaceSaved:true, configError:null };
+    } catch (error) {
+      return { workspaceSaved:true, configError:Object.assign(new Error(error.message),{code:'CONFIG_WRITE'}) };
+    }
+  });
 }
 
 function deleteGameMediaRange(store, gameId) {

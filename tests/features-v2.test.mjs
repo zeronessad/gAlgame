@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { createZip, readZip } from '../src/zip.js';
-import { PLUGIN_SCHEMA, packPluginZip, unpackPluginZip, collectActivePluginCapabilities, validatePluginManifest } from '../src/plugins.js';
+import { PLUGIN_SCHEMA, packPluginZip, unpackPluginZip, collectActivePluginCapabilities, validatePluginManifest, pluginInstallNotices } from '../src/plugins.js';
 import { importStoryFiles } from '../src/story-import.js';
 import { initialState, clone, validateCharacter, validateSubWorld, subWorldMatchesMainWorld, resolveCharacterSprite, collectActiveWorldEntries, buildMessages, extractPartialTurn, estimateAutoReadMs } from '../src/engine.js';
 import { characterFixture, secondCharacter } from './workspace-fixtures.mjs';
@@ -357,6 +357,29 @@ test('galgame-unpacker standalone plugin manifest validates and roundtrips with 
   assert.equal(imported.plugin.tools.length, 2);
 });
 
+test('a plugin .zip carries bin/ for manual installs but never extracts it into the workspace', async () => {
+  const pluginDir = path.resolve('plugins/galgame-unpacker');
+  const manifest = validatePluginManifest(JSON.parse(await fs.readFile(path.join(pluginDir, 'manifest.json'), 'utf8')));
+  assert.deepEqual(manifest.binaryDirs, ['bin/garbro-mod']);
+  const zipBytes = await packPluginZip(manifest, {
+    'client.js': 'export const x = 1;',
+    'bin/garbro-mod/GARbro.Console.exe': new Uint8Array([0x4d, 0x5a]),
+    'bin/garbro-mod/GameData/Formats.dat': new Uint8Array([1, 2, 3])
+  });
+  const archiveFiles = await readZip(zipBytes);
+  // The .zip is the only distribution channel for the gitignored native tooling.
+  assert.ok(archiveFiles['bin/garbro-mod/GARbro.Console.exe'] instanceof Uint8Array);
+  assert.ok(archiveFiles['client.js'] instanceof Uint8Array);
+  // Installing restores manifest capabilities and states where the executables must live.
+  const unpacked = await unpackPluginZip(zipBytes);
+  assert.equal(unpacked.id, 'gAlgame-unpacker');
+  assert.deepEqual(unpacked.binaryDirs, ['bin/garbro-mod']);
+  assert.equal(unpacked.tools.length, 2);
+  assert.deepEqual(pluginInstallNotices(unpacked), [
+    '本机工具（bin/garbro-mod）不会随插件库安装，需在 plugins/ 目录中保留对应可执行文件'
+  ]);
+  assert.deepEqual(pluginInstallNotices({ id: 'plain' }), []);
+});
 test('core importStoryFiles rejects raw commercial archive without unpacker plugin and delegates when supplied', async () => {
   const xp3Bytes = new Uint8Array([0x58, 0x50, 0x33, 0x0d, 0x0a, 0x20, 0x0a, 0x1a, 0x8b, 0x67, 0x01]);
   const rawFile = {

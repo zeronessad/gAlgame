@@ -5,6 +5,9 @@ import android.content.res.AssetManager;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.EOFException;
+import java.io.File;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,8 +24,10 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 public final class LocalBridgeServer {
     private static final int MAX_BODY = 64 * 1024 * 1024;
@@ -48,14 +53,23 @@ public final class LocalBridgeServer {
         MIME.put(".ogg", "audio/ogg");
     }
 
+    interface DownloadHandler {
+        boolean receive(String token, long length, InputStream source) throws Exception;
+    }
+
     private final AssetManager assets;
+    private final DownloadHandler downloads;
+    private final String assetTag;
     private ServerSocket serverSocket;
-    private ExecutorService pool;
+    private ThreadPoolExecutor pool;
     private volatile boolean running;
     private int port;
 
-    public LocalBridgeServer(AssetManager assets) {
+    LocalBridgeServer(AssetManager assets, DownloadHandler downloads, String apkPath) {
         this.assets = assets;
+        this.downloads = downloads;
+        File apk = new File(apkPath);
+        assetTag = "\"" + apk.lastModified() + "-" + apk.length() + "-" + apkPath.hashCode() + "\"";
     }
 
     private static final int PREFERRED_PORT = 17321;
@@ -80,17 +94,24 @@ public final class LocalBridgeServer {
         }
         port = serverSocket.getLocalPort();
         running = true;
-        pool = Executors.newCachedThreadPool();
-        pool.execute(() -> {
+        // Chromium normally opens six same-origin connections. Release idle
+        // workers between loading assets and making model requests.
+        pool = new ThreadPoolExecutor(8, 8, 10L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32));
+        pool.allowCoreThreadTimeOut(true);
+        new Thread(() -> {
             while (running) {
                 try {
                     Socket socket = serverSocket.accept();
-                    pool.execute(() -> handleClient(socket));
+                    try {
+                        pool.execute(() -> handleClient(socket));
+                    } catch (RejectedExecutionException busy) {
+                        socket.close();
+                    }
                 } catch (IOException ignored) {
                     if (!running) break;
                 }
             }
-        });
+        }, "galgame-loopback").start();
         return port;
     }
 
@@ -108,9 +129,10 @@ public final class LocalBridgeServer {
 
     private void handleClient(Socket socket) {
         try (Socket s = socket) {
-            s.setSoTimeout(180_000);
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(15_000);
             BufferedInputStream in = new BufferedInputStream(s.getInputStream(), 16384);
-            OutputStream out = s.getOutputStream();
+            OutputStream out = new BufferedOutputStream(s.getOutputStream(), 32768);
 
             String requestLine = readLine(in);
             if (requestLine == null || requestLine.isEmpty()) return;
@@ -121,7 +143,10 @@ public final class LocalBridgeServer {
 
             Map<String, String> headers = new HashMap<>();
             String line;
+            int headerBytes = 0;
             while ((line = readLine(in)) != null && !line.isEmpty()) {
+                headerBytes += line.length() + 2;
+                if (headerBytes > 65536) { sendJson(out, 431, "{\"error\":\"请求头过长\"}"); return; }
                 int colon = line.indexOf(':');
                 if (colon > 0) {
                     String k = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
@@ -146,12 +171,28 @@ public final class LocalBridgeServer {
                 return;
             }
 
-            if ("/api/android-proxy".equals(pathname)) {
+            if ("/api/android-proxy".equals(pathname) || "/api/android-download".equals(pathname)) {
+                String origin = "http://127.0.0.1:" + port;
+                if (!("127.0.0.1:" + port).equals(headers.get("host")) || !origin.equals(headers.get("origin"))) {
+                    sendJson(out, 403, "{\"error\":\"仅允许应用内请求\"}");
+                    return;
+                }
                 if (!"POST".equals(method)) {
                     sendJson(out, 405, "{\"error\":\"需要 POST 请求\"}");
                     return;
                 }
-                handleProxy(in, out, headers);
+                s.setSoTimeout(180_000);
+                if ("/api/android-download".equals(pathname)) {
+                    try {
+                        long length = Long.parseLong(headers.get("content-length"));
+                        if (headers.containsKey("transfer-encoding") ||
+                            !downloads.receive(headers.get("x-download-token"), length, in)) {
+                            sendJson(out, 403, "{\"error\":\"下载凭据无效或已过期\"}");
+                        } else sendJson(out, 200, "{\"ok\":true}");
+                    } catch (Exception error) {
+                        sendJson(out, 500, "{\"error\":\"文件保存失败，请检查存储空间\"}");
+                    }
+                } else handleProxy(in, out, headers);
                 return;
             }
 
@@ -160,6 +201,11 @@ public final class LocalBridgeServer {
                 return;
             }
 
+            if (assetTag.equals(headers.get("if-none-match"))) {
+                out.write(("HTTP/1.1 304 Not Modified\r\nETag: " + assetTag + "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return;
+            }
             serveAsset(out, pathname, "HEAD".equals(method));
         } catch (Exception ignored) {
         }
@@ -192,7 +238,7 @@ public final class LocalBridgeServer {
             head.append("HTTP/1.1 200 OK\r\n");
             head.append("Content-Type: ").append(contentType).append("\r\n");
             head.append("Transfer-Encoding: chunked\r\n");
-            head.append("Cache-Control: no-cache\r\n");
+            head.append("Cache-Control: no-cache\r\nETag: ").append(assetTag).append("\r\n");
             head.append("X-Content-Type-Options: nosniff\r\n");
             head.append("Connection: close\r\n\r\n");
             out.write(head.toString().getBytes(StandardCharsets.US_ASCII));
@@ -211,7 +257,13 @@ public final class LocalBridgeServer {
         if (proxyMethod == null || proxyMethod.isEmpty()) proxyMethod = "POST";
         proxyMethod = proxyMethod.toUpperCase(Locale.ROOT);
 
-        byte[] reqBody = readRequestBody(in, reqHeaders);
+        byte[] reqBody;
+        try { reqBody = readRequestBody(in, reqHeaders); }
+        catch (IOException | NumberFormatException e) {
+            sendJson(out, 400, "{\"error\":\"请求体不完整或超过 64 MiB\"}");
+            return;
+        }
+        boolean responseStarted = false;
 
         HttpURLConnection conn = null;
         try {
@@ -262,7 +314,12 @@ public final class LocalBridgeServer {
             if (mcpSession != null && mcpSession.matches("[!-~]{1,1024}")) {
                 head.append("Mcp-Session-Id: ").append(mcpSession).append("\r\n");
             }
+            String retryAfter = conn.getHeaderField("Retry-After");
+            if (retryAfter != null && retryAfter.matches("[ -~]{1,100}")) {
+                head.append("Retry-After: ").append(retryAfter).append("\r\n");
+            }
             head.append("Cache-Control: no-store\r\n");
+            responseStarted = true;
             if (status == 204 || status == 304 || "HEAD".equals(proxyMethod)) {
                 head.append("Connection: close\r\n\r\n");
                 out.write(head.toString().getBytes(StandardCharsets.US_ASCII));
@@ -277,13 +334,15 @@ public final class LocalBridgeServer {
 
             if (upIn != null) {
                 try (InputStream stream = upIn) {
-                    writeChunked(stream, out, true);
+                    writeChunked(stream, out, contentType.toLowerCase(Locale.ROOT).startsWith("text/event-stream"));
                 }
             } else {
                 out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
             }
             out.flush();
         } catch (Exception e) {
+            // A truncated stream must fail at the reader, never contain a second HTTP response.
+            if (responseStarted) return;
             String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             sendJson(out, 502, "{\"error\":" + JSONObject.quote("网络请求失败：" + msg) + "}");
         } finally {
@@ -292,7 +351,7 @@ public final class LocalBridgeServer {
     }
 
     private static void writeChunked(InputStream stream, OutputStream out, boolean flushEachChunk) throws IOException {
-        byte[] chunk = new byte[flushEachChunk ? 4096 : 16384];
+        byte[] chunk = new byte[flushEachChunk ? 4096 : 32768 - 16];
         byte[] crlf = "\r\n".getBytes(StandardCharsets.US_ASCII);
         int read;
         while ((read = stream.read(chunk)) != -1) {
@@ -312,7 +371,7 @@ public final class LocalBridgeServer {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             while (true) {
                 String sizeLine = readLine(in);
-                if (sizeLine == null) break;
+                if (sizeLine == null) throw new EOFException();
                 int semi = sizeLine.indexOf(';');
                 if (semi >= 0) sizeLine = sizeLine.substring(0, semi);
                 int chunkSize = Integer.parseInt(sizeLine.trim(), 16);
@@ -320,16 +379,16 @@ public final class LocalBridgeServer {
                     readLine(in);
                     break;
                 }
-                if (out.size() + chunkSize > MAX_BODY) throw new IOException("请求过大");
+                if (chunkSize < 0 || chunkSize > MAX_BODY - out.size()) throw new IOException("请求过大");
                 byte[] buf = new byte[chunkSize];
                 int off = 0;
                 while (off < chunkSize) {
                     int n = in.read(buf, off, chunkSize - off);
-                    if (n < 0) break;
+                    if (n < 0) throw new EOFException();
                     off += n;
                 }
                 out.write(buf, 0, off);
-                readLine(in);
+                if (!"".equals(readLine(in))) throw new IOException("无效的请求分片");
             }
             return out.toByteArray();
         }
@@ -337,13 +396,13 @@ public final class LocalBridgeServer {
         String cl = headers.get("content-length");
         if (cl == null) return new byte[0];
         int len = Integer.parseInt(cl.trim());
-        if (len <= 0) return new byte[0];
+        if (len < 0) throw new IOException("无效的请求长度");
         if (len > MAX_BODY) throw new IOException("请求过大");
         byte[] buf = new byte[len];
         int off = 0;
         while (off < len) {
             int n = in.read(buf, off, len - off);
-            if (n < 0) break;
+            if (n < 0) throw new EOFException();
             off += n;
         }
         return buf;
@@ -355,6 +414,7 @@ public final class LocalBridgeServer {
         boolean any = false;
         while ((b = in.read()) != -1) {
             any = true;
+            if (out.size() >= 65536) throw new IOException("请求头过长");
             if (b == '\n') break;
             if (b != '\r') out.write(b);
         }

@@ -353,3 +353,15 @@ test('image workflow preserves valid badgeColor and defaultBadgeColor across nor
   assert.equal(target.defaultBadgeColor, '#7c3aed');
   assert.equal(target.nodes[0].badgeColor, '#db2777');
 });
+
+test('image output keeps the selected asset location and clears legacy gallery targets', () => {
+  const wf = createDefaultImageWorkflow();
+  const output = wf.nodes.find(n => n.type === 'image-output');
+  output.data = { targetLibrary: 'gallery' };
+  const readOutput = () => imageWorkflowMod.normalizeImageWorkflow(structuredClone(wf)).nodes.find(n => n.type === 'image-output').data;
+  assert.equal(readOutput().targetDestination, '');
+  assert.equal(readOutput().targetPackId, '');
+  output.data = { targetPackId: 'game:abc', targetDestination: 'folder:xyz' };
+  assert.equal(readOutput().targetDestination, 'folder:xyz');
+  assert.equal(readOutput().targetPackId, 'game:abc');
+});

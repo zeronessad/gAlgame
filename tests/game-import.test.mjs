@@ -167,8 +167,25 @@ test('only rotates automatic snapshots and keeps snapshots from separate standal
   assert.equal(updated[0].id, 'latest');
   assert.ok(!updated.some(save => save.id === 'renamed'));
   assert.ok(updated.some(save => save.id === 'other'));
-  assert.equal(updated.filter(save => saveKind(save) === 'auto').length, 30);
+  // The budget is per story: other stories never evict this one, and manual saves are untouched.
+  assert.equal(updated.filter(save => saveKind(save) === 'auto').length, 34);
   assert.equal(updated.filter(save => saveKind(save) === 'manual').length, 36);
+  const crowded = Array.from({ length: 40 }, (_, i) => ({ ...save(`one-${i}`, '自动快照', 'auto', 'one'), turningKey: `k-${i}` }));
+  const trimmed = addSave(crowded, { ...save('fresh', '自动快照', 'auto', 'one'), turningKey: 'k-fresh' });
+  assert.equal(trimmed[0].id, 'fresh');
+  assert.equal(trimmed.filter(save => saveKind(save) === 'auto').length, 30);
+  assert.ok(trimmed.some(save => save.id === 'one-28'));
+  assert.ok(!trimmed.some(save => save.id === 'one-29'));
+});
+
+test('a keyed automatic snapshot never wipes unkeyed or differently keyed snapshots of the same story', () => {
+  const save = (id, turningKey, storyId = 'one') => ({ id, kind: 'auto', label: '自动快照', story: { id: storyId }, ...(turningKey ? { turningKey } : {}) });
+  const records = [save('generic'), save('hub', 'script-hub:n1'), save('fork', 'fork-start:tl-1')];
+  const updated = addSave(records, save('ending', 'script-end:e1'));
+  // Only the same turning slot is replaced, so all three earlier snapshots stay.
+  assert.deepEqual(updated.map(item => item.id), ['ending', 'generic', 'hub', 'fork']);
+  const replaced = addSave(updated, save('hub-again', 'script-hub:n1'));
+  assert.deepEqual(replaced.map(item => item.id), ['hub-again', 'ending', 'generic', 'fork']);
 });
 
 function rpa(version, malicious = false) {

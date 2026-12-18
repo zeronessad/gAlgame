@@ -30,6 +30,11 @@ test('plays six authored node types, branches on flags, takes a reply, rejoins, 
   beginTimelineRun(state, workflow, null);
   assert.ok(stepTimelineRun(state, game));
   assert.deepEqual(state.story.choices.map(choice => choice.text), ['帮忙', '离开']);
+  const pathBeforeReply = [...state.story.sourceReplay.path];
+  commitTurn(state, {speaker:'旁白', text:'她等着你的决定。', choices:[], delta:{}}, '请稍等一下');
+  refreshTimelineChoices(state, game);
+  assert.deepEqual(state.story.sourceReplay.path, pathBeforeReply);
+  assert.deepEqual(state.story.choices.map(choice => choice.text), ['帮忙', '离开']);
   const save = makeSave(state, '抉择前');
   assert.ok(stepTimelineRun(state, game, 1));
   assert.equal(state.story.endingTitle, '道别');

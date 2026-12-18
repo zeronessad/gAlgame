@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  initialState, defaultWorld, characterIdentityKey, validateCharacter, validateWorld, buildMessages,
+  initialState, makeSave, restoreSave, defaultWorld, characterIdentityKey, validateCharacter, validateWorld, buildMessages,
   resolveCharacterModelConfig, resolveCharacterSprite, parseTurn, demoTurn, commitTurn, rollback
 } from '../src/engine.js';
 import {
@@ -20,8 +20,8 @@ import {
 } from '../src/asset-tree.js';
 import {
   applyHijackStageDirection, buildGameBackgroundCatalog, buildHijackStageContext,
-  buildScriptHistory, convergeBranchToCanon, forkGameTimeline, openGameTimeline,
-  replaceProtagonistNamesInText, resolveGameBackgroundKey, resolveProtagonistSpeaker, showReplay
+  buildScriptHistory, convergeBranchToCanon, forkGameTimeline, openGameTimeline, rollbackScriptTo,
+  replaceProtagonistNamesInText, resolveGameBackgroundKey, resolveProtagonistSpeaker
 } from '../src/game-session.js';
 import { computeStageAspectRatio, syncStageBackgroundAspect } from '../src/motion.js';
 import { layoutWorkflowNodes } from '../src/workflow-layout.js';
@@ -752,6 +752,13 @@ test('independent branch endings emit fork-ending nodes and converging branches 
     branchImpact: 'major',
     independentEnding: { title: '独立结局 · 远方的黎明', description: '两人乘上清晨第一班列车离开小镇。' }
   }));
+  const setup = { ...parsed, newFlags: [{key:'远行准备', initial:0, delta:1, reason:'准备出发'}],
+    newEndings: [{title:parsed.independentEnding.title, description:parsed.independentEnding.description,
+      mode:'all', conditions:[{flag:'远行准备',op:'>=',value:2}]}] };
+  assert.equal(commitTurn(state, setup, '准备出发'), null);
+  assert.equal(state.story.lastDynamicChanges.addedEndings.length, 1);
+  assert.equal(commitTurn(state, parsed, '再等等'), null);
+  assert.equal(commitTurn(state, {...parsed, independentEnding:null, delta:{远行准备:1}}, '买好车票'), null);
   const ending = commitTurn(state, parsed, '一起出发吧');
   assert.equal(ending?.title, '独立结局 · 远方的黎明');
   assert.equal(state.story.fork.status, 'ended');
@@ -913,4 +920,46 @@ test('story cast selection distinguishes cards from different packages with the 
     .characters.map(card => card.gameMediaId);
   assert.deepEqual(castIds([characterIdentityKey(second)]), ['pack-2']);
   assert.deepEqual(castIds([first.id, characterIdentityKey(second)]), ['pack-1', 'pack-2']);
+});
+
+test('AI interruptions return to the immediate canon node and gate consequential choices', () => {
+  const game = makeCanonGameFixture();
+  const state = initialState();
+  state.games[game.id] = game;
+  openGameTimeline(state, game);
+  const start = () => forkGameTimeline(state, game, { name: '插话', instruction: '早安', nodeId: 'n1' });
+  start();
+  const turn = parseTurn(JSON.stringify({ text:'早安。', choices:['问候','继续','离开'].map(text => ({text})),
+    independentEnding:{title:'无条件结局'} }));
+  assert.equal(commitTurn(state, turn, '早安'), null);
+  assert.deepEqual(state.story.choices, []);
+  assert.equal(commitTurn(state, {...turn, rejoinCanonNodeId:'n999'}, ''), null);
+  assert.equal(state.story.fork.pendingRejoinNodeId, 'n2');
+  convergeBranchToCanon(state, game);
+  assert.equal(state.story.nodeId, 'n2');
+  start();
+  const key = {...turn, branchImpact:'major', decisionPoint:true};
+  commitTurn(state, key, '离开这里');
+  assert.equal(state.story.choices.length, 2);
+  commitTurn(state, key, '继续');
+  assert.deepEqual(state.story.choices, []);
+  assert.equal(state.story.fork.pendingRejoinNodeId, '');
+});
+
+test('script history interleaves player and AI turns across convergence, save and rollback', () => {
+  const game = makeCanonGameFixture(), state = initialState();
+  state.games[game.id] = game;
+  openGameTimeline(state, game);
+  forkGameTimeline(state, game, {name:'问候', instruction:'早安', nodeId:'n1'});
+  commitTurn(state, parseTurn('{"speaker":"千绘莉","text":"早上好。"}'), '早安');
+  commitTurn(state, parseTurn('{"speaker":"千绘莉","text":"进来吧。"}'), '');
+  convergeBranchToCanon(state, game);
+  const read = cursor => buildScriptHistory(game, cursor).map(e => e.inserted ? e.text : e.nodeId);
+  const expected = ['n1','早安','早上好。','进来吧。','n2'];
+  assert.deepEqual(read(game.replay), expected);
+  const snapshot = makeSave(state, '插话后');
+  assert.ok(rollbackScriptTo(state, game, 0));
+  assert.deepEqual(read(game.replay), ['n1']);
+  restoreSave(state, snapshot);
+  assert.deepEqual(read(state.story.sourceReplay), expected);
 });
