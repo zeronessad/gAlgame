@@ -213,7 +213,9 @@ export function resolveMediaIssue(manifest, id, path) {
   const mediaIssues = { ...manifest.mediaIssues };
   delete mediaIssues[id];
   const row = manifest.mediaCatalog?.[path] || { source: path, roles: [] };
-  return { ...manifest, assets: { ...manifest.assets, [id]: path }, mediaIssues, mediaCatalog: { ...manifest.mediaCatalog,
+  const repairedMediaIds = Array.isArray(manifest.repairedMediaIds) ? manifest.repairedMediaIds : [];
+  return { ...manifest, assets: { ...manifest.assets, [id]: path }, mediaIssues,
+    repairedMediaIds: [...repairedMediaIds, id], mediaCatalog: { ...manifest.mediaCatalog,
     [path]: { ...row, roles: [...new Set([...row.roles, issue.role])] }
   } };
 }

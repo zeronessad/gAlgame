@@ -1,4 +1,5 @@
 import { bindPackageConnection } from './local-config.js';
+import { characterIdentityKey, matchesWorkflowTarget } from './card-identity.js';
 import {createDedicatedImageWorkflow,createWorkflowNode,defaultImageParamsNodeData,sanitizeBadgeColor,IMAGE_NODE_TYPES,topologicalSortWorkflow} from './image-workflow.js';
 import {createDedicatedTtsWorkflow,createTtsWorkflowNode,normalizeTtsPlayback,TTS_NODE_TYPES,topologicalSortTtsWorkflow} from './tts-workflow.js';
 import {createMemoryWorkflow,memoryServiceSettings,compileMemoryWorkflow,MEMORY_WORKFLOW_NODE_TYPES} from '../plugins/memory-services/workflow.js';
@@ -114,6 +115,38 @@ function hydrate(flow, kind, game, card) {
 
 const packageCards = game => [...(game.lore?.characters || []), game.lore?.protagonist].filter(c => c?.id);
 const packageFlowId = (game, card, kind) => 'pack-' + game.id + '-' + (card ? card.id + '-' : '') + kind;
+
+// Missing IDs allow old workflows to be found by their binding. null records
+// an explicit "恢复全局", keeping the dedicated graph available for later use.
+export function setCardWorkflow(state, card, kind, id, persona = false) {
+  const key = kind + 'WorkflowId';
+  const game = state.games?.[card.gameMediaId];
+  const targets = new Set([card]);
+  if (persona) {
+    const role = game?.lore?.protagonist;
+    if (role && role.id === (card.packageRoleId || card.id)) targets.add(role);
+    if (!state.story?.loadedSaveId && state.story?.player?.id === card.id) targets.add(state.story.player);
+  } else {
+    const identity = characterIdentityKey(card);
+    for (const item of [...(state.characterLibrary || []), ...(state.characters || [])]) {
+      if (characterIdentityKey(item) === identity) targets.add(item);
+    }
+    const role = game?.lore?.characters?.find(item => item.id === card.id);
+    if (role) targets.add(role);
+  }
+  for (const target of targets) target[key] = id;
+}
+
+export function clearDeletedWorkflow(state, kind, workflow) {
+  const key = kind + 'WorkflowId';
+  const cards = [...(state.characters || []), ...(state.characterLibrary || []), ...(state.userCards || []),
+    state.story?.player, ...Object.values(state.games || {}).flatMap(packageCards)];
+  for (const card of cards) {
+    if (card && (card[key] === workflow.id || (card[key] === undefined &&
+      matchesWorkflowTarget(workflow, 'character', card.id, card.gameMediaId)))) card[key] = null;
+  }
+}
+
 function linkedCards(state, game, card) {
   const list = card === game.lore?.protagonist ? state.userCards : state.characterLibrary;
   const current = state.story?.gameId === game.id && card !== game.lore?.protagonist ? state.characters : [];
@@ -132,12 +165,24 @@ export function exportCharacterFlows(settings, game, state = {}) {
     const role = pack?.roles?.find(r => r?.id === card.id);
     const targets = linkedCards(state, game, card);
     const graphs = {};
+    const followGlobal = [];
     for (const kind of roleKinds) {
-      const bound = targets.map(c => lookup(kind, c[kind+'WorkflowId'])).find(Boolean);
-      const flow = bound || lookup(kind, packageFlowId(game,card,kind)) || role?.graphs?.[kind];
-      if (flow) graphs[kind] = portableGraph(flow,kind,'game:'+game.id);
+      const key = kind + 'WorkflowId';
+      const detached = targets.find(c => c[key] !== undefined)?.[key] === null;
+      const bound = !detached && targets.map(c => lookup(kind, c[key])).find(Boolean);
+      // A graph created in the card editor has a local ID. Its scoped binding
+      // survives switching to global and disappears when the graph is deleted.
+      const flow = bound || lookup(kind, packageFlowId(game,card,kind))
+        || (kind !== 'decision' && settings[kind + 'Workflows']?.find(wf =>
+          targets.some(c => matchesWorkflowTarget(wf, 'character', c.id, game.id))))
+        || (!detached && role?.graphs?.[kind]);
+      if (flow) {
+        graphs[kind] = portableGraph(flow,kind,'game:'+game.id);
+        if (detached) followGlobal.push(kind);
+      }
     }
-    if (Object.keys(graphs).length) roles.push({ id: card.id, name: safeText(card.name), style: safeText(role?.style), voice: safeText(role?.voice), graphs });
+    if (Object.keys(graphs).length) roles.push({ id: card.id, name: safeText(card.name), style: safeText(role?.style), voice: safeText(role?.voice), graphs,
+      ...(followGlobal.length && { followGlobal }) });
   }
   const vector = lookup('vector', packageFlowId(game,null,'vector')) || pack?.vector ||
     (roles.length && lookup('vector', memory.stageOutput?.workflowId));
@@ -157,7 +202,8 @@ export function prepareCharacterFlows(game) {
     if (!role || (!portable && (!/^long[a-z0-9_.-]{1,50}$/.test(role.voice) || typeof role.style !== 'string'))) continue;
     const flows = portable ? role.graphs : characterFlows(card, role.voice, role.style.slice(0,120));
     for (const kind of roleKinds) {
-      if (flows?.[kind]) result.push({ card, kind, flow: portable ? hydrate(flows[kind],kind,game,card) : flows[kind] });
+      if (flows?.[kind]) result.push({ card, kind, flow: portable ? hydrate(flows[kind],kind,game,card) : flows[kind],
+        followGlobal: portable && kind !== 'decision' && Array.isArray(role.followGlobal) && role.followGlobal.includes(kind) });
     }
   }
   if (portable && pack.vector) result.push({ kind: 'vector', flow: hydrate(pack.vector,'vector',game) });
@@ -169,7 +215,7 @@ export function installCharacterFlows(state, game, prepared = prepareCharacterFl
   const portable = game.manifest.characterWorkflows.schema === portableSchema;
   const settings = state.settings;
   const memory = memoryServiceSettings(settings);
-  for (const { card, kind, flow } of prepared) {
+  for (const { card, kind, flow, followGlobal } of prepared) {
     const media = kind === 'image' || kind === 'tts';
     if (portable && media) bindPackageConnection(settings,kind,flow);
     flow.id = packageFlowId(game,card,kind);
@@ -179,7 +225,7 @@ export function installCharacterFlows(state, game, prepared = prepareCharacterFl
     if (media || kind === 'decision') {
       const key = kind+'WorkflowId';
       for (const target of linkedCards(state,game,card)) {
-        if (!list.some(w => w.id === target[key])) target[key] = flow.id;
+        if (target[key] !== null && !list.some(w => w.id === target[key])) target[key] = followGlobal ? null : flow.id;
       }
     }
     if (kind === 'vector' && !settings.memoryServices?.vector?.model && !settings.memoryServices?.vector?.enabled) {

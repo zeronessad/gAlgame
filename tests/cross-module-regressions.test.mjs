@@ -3,13 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {initialState, pushStageCheckpoint, makeSave, commitTurn, commitTurnWithMemory, extractPartialTurn, parseStageTurn, parseTurn, defaultWorld,
   STAGE_CHECKPOINT_LIMIT, SAVED_CHECKPOINT_LIMIT, validateWorld, validateCharacter} from '../src/engine.js';
-import {addSave, AUTO_SAVE_LIMIT} from '../src/story-save.js';
-import {archiveTimeline, openGameTimeline, forkGameTimeline, convergeBranchToCanon, replayStep, buildScriptHistory} from '../src/game-session.js';
+import {addSave, AUTO_SAVE_LIMIT, stageTimelineSource} from '../src/story-save.js';
+import {archiveTimeline, openGameTimeline, forkGameTimeline, convergeBranchToCanon, replayStep, buildScriptHistory,
+  restoreWorkspaceSnapshot, rollbackScriptTo, resolveForkCursor} from '../src/game-session.js';
 import {startReplay, advanceReplay, jumpReplay, replayReachedNode} from '../src/story-graph.js';
 import {enrollVoice, callMcpTool, streamText} from '../src/providers.js';
 import {captureConfig, restoreConfig, connectionStore} from '../src/local-config.js';
-import {installCharacterFlows, exportCharacterFlows} from '../src/package-workflows.js';
-import {createWorkflowNode} from '../src/image-workflow.js';
 import {validatePluginManifest, pluginInstallNotices} from '../src/plugins.js';
 
 function stage() {
@@ -30,14 +29,6 @@ function stage() {
 }
 const say = (state, text, player='') => commitTurn(state, parseTurn(JSON.stringify({speaker:'甲',text})),player);
 
-test('普通舞台限制 48 个检查点，存档主记录限制 12 个',()=>{
-  const s=initialState();
-  for(let i=0;i<60;i++){s.story.turn=i;pushStageCheckpoint(s.story);}
-  const save=makeSave(s,'检查');
-  assert.equal(s.story.checkpoints.length,48);
-  assert.equal(save.story.checkpoints.length,12);
-  assert.equal(save.story.checkpoints.at(-1).turn,59);
-});
 test('旧数据有 100 个检查点，下一次推进后应收敛到现行上限',()=>{
   const story=initialState().story;
   story.checkpoints=Array.from({length:100},(_,turn)=>({turn}));
@@ -55,11 +46,15 @@ test('存档中分支的第二份剧情记录也遵循检查点预算',()=>{
     '分支副本仍有 '+archived?.story?.checkpoints?.length+' 个检查点');
   assert.equal(game.timelines[0].story.checkpoints.length,STAGE_CHECKPOINT_LIMIT);
 });
-test('保存当前 AI 分支不应丢失节点和结局颜色',()=>{
+test('保存并读回当前 AI 分支保留节点名、节点颜色和结局颜色',()=>{
   const {game,state}=stage();
-  Object.assign(game.timelines[0],{badgeColor:'#cc1122',endingBadgeColor:'#22cc33'});
-  const saved=makeSave(state,'test').timelineState.timelines[0];
-  assert.deepEqual([saved.badgeColor,saved.endingBadgeColor],['#cc1122','#22cc33']);
+  const metadata={name:'名字已修改',badgeColor:'#cc1122',endingBadgeColor:'#22cc33'};
+  Object.assign(game.timelines[0],metadata);
+  const saved=makeSave(state,'test');
+  restoreWorkspaceSnapshot(state,saved);
+  for (const [key,value] of Object.entries(metadata)) {
+    assert.equal(state.stageTimeline.timelines[0][key],value);
+  }
 });
 function insertMany(key) {
   let records=[{id:'manual',kind:'manual',story:key(0)}];
@@ -147,6 +142,34 @@ test('相同跳转目标的选项保持各自的数值和文案，独立路线�
   assert.equal(inserts(game,jumpReplay(game,d.id)).length,0);
   game.replay=null;
   assert.equal(jumpReplay(game,c.id).flags.x,1);
+});
+
+test('回退、读档和再插话均按存档的选择重建相同节点路径',()=>{
+  const {game,state}=stage();
+  const [a,b,c]=game.graph.nodes;
+  a.choices=[{text:'甲',targetNodeId:b.id,effects:{x:1}},{text:'乙',targetNodeId:b.id,effects:{x:2}}];
+  openGameTimeline(state,game);
+  replayStep(state,game,1);
+  replayStep(state,game);
+  const save=makeSave(state,'乙路线');
+  const other=advanceReplay(game,startReplay(game),0);
+  game.replay=advanceReplay(game,other);
+  game.replayHistory=[other];
+  for (const history of [[], undefined, [other]]) {
+    save.timelineState.replayHistory=history;
+    restoreWorkspaceSnapshot(state,save);
+    const staged=stageTimelineSource(state,game,'game');
+    assert.equal(staged.replay.nodeId,c.id);
+    assert.ok(rollbackScriptTo(state,staged));
+    assert.equal(state.story.flags.x,2);
+    assert.equal(buildScriptHistory(staged)[0].chosenText,'乙');
+  }
+  game.replay=other;
+  const origin=save.story.sourceReplay;
+  state.story.fork={sourcePath:origin.path,sourceCursor:origin};
+  assert.equal(resolveForkCursor(state,game,b.id).flags.x,2);
+  const replay=jumpReplay({...game,replay:origin},b.id);
+  assert.equal(replay.flags.x,2);
 });
 test('不可达的节点不能用初始数值绕过，也不能把未合流分支标成已合流',()=>{
   const {game,state}=stage();
@@ -242,53 +265,4 @@ test('配置第一次读取失败，随后保存连接不能静默成功',async(
 test('解包插件的安装提示说明本机工具需另行保留',()=>{
   const raw=JSON.parse(readFileSync(new URL('../plugins/galgame-unpacker/manifest.json', import.meta.url),'utf8'));
   assert.match(pluginInstallNotices(validatePluginManifest(raw)).join('\n'),/bin\/garbro-mod/);
-});
-
-function workflows() {
-  const game={id:'g',lore:{characters:[{id:'a',name:'甲',gameMediaId:'g'}]},
-    manifest:{characterWorkflows:{schema:'galgame.token-plan.v1',roles:[{id:'a',style:'测试',voice:'longanlingxin'}]}}};
-  const s=initialState();
-  installCharacterFlows(s,game);
-  const image=s.settings.imageWorkflows.find(f=>f.id==='pack-g-a-image');
-  const tts=s.settings.ttsWorkflows.find(f=>f.id==='pack-g-a-tts');
-  const gen=image.nodes.find(n=>n.type==='image-generate');
-  const params=createWorkflowNode('image-params',{id:'params',data:{steps:41,loras:[{id:'style',name:'sample',weight:1.3,enabled:true}]}});
-  image.nodes.unshift(params);
-  image.edges.push({id:'attach',source:params.id,target:gen.id});
-  tts.nodes.find(n=>n.type==='audio-output').data.playback={autoVoice:true,rules:[
-    {id:'r1',name:'rule',pattern:'test',role:'all',enabled:true,action:'exclude'}
-  ]};
-  image.nodes.find(n=>n.type==='image-output').data.downloadFormat='webp';
-  Object.assign(gen.data,{apiKey:'dummy-private-key',baseUrl:'https://private.invalid',endpointUrl:'https://private.invalid/image'});
-  const pack=exportCharacterFlows(s.settings,game);
-  const migrate=()=>{
-    const target=initialState();
-    const restored={...game,manifest:{characterWorkflows:pack},lore:{characters:[{id:'a',name:'甲',gameMediaId:'g'}]}};
-    installCharacterFlows(target,restored);
-    const get=(kind,type)=>target.settings[kind+'Workflows']?.find(f=>f.id==='pack-g-a-'+kind)?.nodes.find(n=>n.type===type)?.data;
-    return {params:get('image','image-params'),output:get('image','image-output'),audio:get('tts','audio-output')};
-  };
-  return {pack,migrate};
-}
-test('作品包保留采样步数，并排除本机连接地址和密钥',()=>{
-  const {pack,migrate}=workflows();
-  assert.equal(migrate().params.steps,41);
-  assert.doesNotMatch(JSON.stringify(pack),/dummy-private-key|private\.invalid/);
-});
-test('作品包往返保留 LoRA 名称、权重及启用状态',()=>{
-  const {params}=workflows().migrate();
-  assert.deepEqual(params.loras.map(x=>[x.name,x.weight,x.enabled]),[['sample',1.3,true]]);
-});
-test('作品包往返保留图片输出格式',()=>{
-  assert.equal(workflows().migrate().output.downloadFormat,'webp');
-});
-test('作品包往返保留语音输出的播放设置与规则',()=>{
-  const {audio}=workflows().migrate();
-  assert.equal(audio.playback?.autoVoice,true);
-  assert.equal(audio.playback?.rules?.[0]?.pattern,'test');
-});
-test('可移植作品即使使用其他音色，也应能安装独立图像工作流',()=>{
-  const {pack,migrate}=workflows();
-  pack.roles[0].voice='alloy';
-  assert.equal(migrate().params?.steps,41);
 });

@@ -495,7 +495,7 @@ export function resolveTtsWorkflowForTask(settings, { character = null, explicit
     const explicit = byId(explicitWorkflowId);
     if (explicit) return { workflow: explicit, source: 'explicit' };
   }
-  if (character) {
+  if (character && character.ttsWorkflowId !== null) {
     const charById = character.ttsWorkflowId ? byId(character.ttsWorkflowId) : null;
     if (charById) return { workflow: charById, source: 'character' };
     const charByBinding = findBoundTtsWorkflow(workflows, 'character', character.id, character.gameMediaId);

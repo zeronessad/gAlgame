@@ -95,9 +95,9 @@ function restorePlayback(state, progress) {
   state.unlockedEndings = progress.unlockedEndings;
 }
 
-function queueWrite(commit, removeGameMedia = [], afterCommit) {
+function queueWrite(commit, { removeGameMedia = [], addMedia } = {}, afterCommit) {
   const write = writeQueue.then(() => new Promise((resolve, reject) => {
-    const stores = removeGameMedia.length ? ['data', 'mediaStore'] : ['data'];
+    const stores = removeGameMedia.length || addMedia ? ['data', 'mediaStore'] : ['data'];
     const tx = db.transaction(stores, 'readwrite');
     const data = tx.objectStore('data');
     const nextRevision = crypto.randomUUID();
@@ -108,6 +108,8 @@ function queueWrite(commit, removeGameMedia = [], afterCommit) {
         if (revision != null && revision !== (request.result || '')) {
           throw Object.assign(new Error('其他标签页已更新工作区，本次修改未写入。重新载入此页面可读取最新状态。'), { code: 'WORKSPACE_CONFLICT' });
         }
+        // A single replacement must never outlive a failed manifest update.
+        if (addMedia) tx.objectStore('mediaStore').add(addMedia.blob, [addMedia.gameId, addMedia.path]);
         commit(data, nextRevision);
         data.put(nextRevision, 'revision');
         for (const id of removeGameMedia) deleteGameMediaRange(tx.objectStore('mediaStore'), id);
@@ -142,10 +144,10 @@ export function persistPlayback(state) {
   return queueWrite((data, nextRevision) => {
     if (savedStageKey !== key) throw new Error('舞台已切换，无法写入旧进度');
     data.put({ ...progress, revision:nextRevision }, 'playback');
-  }, [], () => ({ workspaceSaved:true, playbackOnly:true, configError:null }));
+  }, {}, () => ({ workspaceSaved:true, playbackOnly:true, configError:null }));
 }
 
-export function persist(state, { removeGameMedia = [] } = {}) {
+export function persist(state, options = {}) {
   const config = captureConfig(state.settings,state);
   const clean = structuredClone(state);
   for (const service of ['llm', 'image', 'tts', 'memoryLlm']) if (clean.settings?.[service]) clean.settings[service].apiKey = '';
@@ -187,7 +189,7 @@ export function persist(state, { removeGameMedia = [] } = {}) {
     if (!desktop) data.put(config, 'config.json');
     data.put(clean, 'state');
     data.delete('playback');
-  }, removeGameMedia, async () => {
+  }, options, async () => {
     savedStageKey = stageKey(clean);
     // A rejected workspace write means it is safe for the caller to roll back
     // in-memory saves and remove newly imported media. A later configuration

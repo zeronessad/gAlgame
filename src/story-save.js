@@ -165,29 +165,89 @@ export function detectPlotTurningPoint({
 }
 
 const packageKeys = new WeakMap();
-export function savedPackageKey(game) {
+
+// Older saves have only the exact key, even if made between two repairs.
+// Repairs append an optional uploaded file followed by its alias. The key's
+// length identifies at most one earlier prefix. Verify its full key lazily.
+function previousRepairMatcher(source, repairs, sourceKey, fingerprint) {
+  if (repairs.length < 2) return;
+  const versions = new Map();
+  let length = Number.parseInt(sourceKey, 10);
+  for (let i = 0; i < repairs.length - 1; i++) {
+    const entry = repairs[i];
+    length += JSON.stringify(entry).length + (source.length || i ? 1 : 0);
+    if (entry[0] !== entry[1]) versions.set(length, { count: i + 1 });
+  }
+  if (!versions.size) return;
+  return key => {
+    const version = versions.get(Number.parseInt(key, 10));
+    if (!version) return false;
+    version.key ??= fingerprint(source.concat(repairs.slice(0, version.count)));
+    return key === version.key;
+  };
+}
+
+function packageIdentity(game) {
   const { manifest, graph } = game;
   const cached = packageKeys.get(manifest);
-  if (cached?.graph === graph) return cached.key;
+  if (cached?.graph === graph && cached.nodes === graph.nodes) return cached;
   // Visual add-ons under this directory don't affect the source route or saves.
   const presentation = new Set((Array.isArray(manifest.presentationAssets) ? manifest.presentationAssets : [])
     .filter(path => typeof path === 'string' && path.startsWith('media/sprites/工作台主角/')));
-  const data = JSON.stringify([manifest.entryNodeId, Object.entries(manifest.initialFlags || {}).sort(),
-    Object.entries(manifest.assets || {}).filter(([name, path]) => name !== path || !presentation.has(path)).sort(), graph.nodes]);
-  const key = `${data.length}:${crc32(new TextEncoder().encode(data)).toString(16)}`;
-  packageKeys.set(manifest, { graph, key });
-  return key;
+  const assets = Object.entries(manifest.assets || {}).filter(([name, path]) => name !== path || !presentation.has(path));
+  const flags = Object.entries(manifest.initialFlags || {}).sort();
+  const fingerprint = entries => {
+    const data = JSON.stringify([manifest.entryNodeId, flags, entries.sort(), graph.nodes]);
+    return `${data.length}:${crc32(new TextEncoder().encode(data)).toString(16)}`;
+  };
+  // Keep the exact v0.0.3 key for installs. Only the aliases created by the
+  // missing-media repair tool and its uploads are optional for save loading.
+  const repaired = new Set(Array.isArray(manifest.repairedMediaIds) ? manifest.repairedMediaIds : []);
+  const source = [], repairs = [];
+  for (const entry of assets) {
+    const [name, path] = entry;
+    const repair = name === path ? path.startsWith('media/other/补传/')
+      : /^media-ref-\d+$/.test(name) || repaired.has(name);
+    (repair ? repairs : source).push(entry);
+  }
+  const key = fingerprint(assets);
+  const sourceKey = repairs.length ? fingerprint(source) : key;
+  const identity = { graph, nodes: graph.nodes, key, sourceKey,
+    matchesPrevious: previousRepairMatcher(source, repairs, sourceKey, fingerprint) };
+  packageKeys.set(manifest, identity);
+  return identity;
+}
+
+export function savedPackageKey(game) {
+  return packageIdentity(game).key;
+}
+
+export function savePackageReference(game) {
+  const { key, sourceKey } = packageIdentity(game);
+  return { title: game.manifest.title, key, ...(sourceKey !== key && { sourceKey }) };
 }
 
 export function resolveSavePackage(save, games = {}) {
   const story = save?.story;
   if (!story?.gameId) return null;
-  if (Object.hasOwn(games, story.gameId)) {
-    const game = games[story.gameId];
-    if (!save.package?.key || savedPackageKey(game) === save.package.key) return game;
+  const local = Object.hasOwn(games, story.gameId) && games[story.gameId];
+  const key = save.package?.key;
+  if (local && (!key || savedPackageKey(local) === key)) return local;
+  if (key) {
+    const compatibleSource = game => {
+      const candidate = packageIdentity(game);
+      return candidate.sourceKey === (save.package.sourceKey || key)
+        || (!save.package.sourceKey && typeof key === 'string' && candidate.matchesPrevious?.(key));
+    };
+    if (local && compatibleSource(local)) return local;
+    const installed = Object.values(games);
+    const exact = installed.findLast(game => savedPackageKey(game) === key);
+    if (exact) return exact;
+    const repaired = installed.filter(compatibleSource);
+    // Two differently repaired copies are not interchangeable without an ID.
+    return repaired.length === 1 ? repaired[0] : null;
   }
   const compatible = Object.values(games).filter(game => {
-    if (save.package?.key) return savedPackageKey(game) === save.package.key;
     if (game.manifest.title !== (save.package?.title || story.title)) return false;
     const node = game.graph.nodes.find(node => node.id === (story.fork?.sourceNodeId || story.nodeId));
     if (!node || (story.mode === 'script' && (node.text || '') !== story.line?.text)) return false;
@@ -210,13 +270,21 @@ export function rebindSavePackage(save, gameId) {
   };
   const rebindMedia = entry => {
     if (!entry) return;
-    for (const key of ['portrait', 'reference', 'avatar', 'background']) {
+    for (const key of ['portrait', 'reference', 'avatar', 'cover', 'background']) {
       if (entry[key]) entry[key] = media(entry[key]);
     }
     for (const variants of [entry.expressions, entry.actions]) {
       if (Array.isArray(variants)) for (const variant of variants) if (variant?.image) variant.image = media(variant.image);
     }
     if (entry.gameMediaId === oldId) entry.gameMediaId = gameId;
+    for (const kind of ['image', 'tts', 'decision']) {
+      const key = kind + 'WorkflowId';
+      const id = entry[key];
+      const prefix = 'pack-' + oldId + '-';
+      if (typeof id === 'string' && id.startsWith(prefix) && id.endsWith('-' + kind)) {
+        entry[key] = 'pack-' + gameId + '-' + id.slice(prefix.length);
+      }
+    }
   };
   const checkpoints = Array.isArray(snapshot.story.checkpoints) ? snapshot.story.checkpoints : [];
   const tlStories = Array.isArray(snapshot.timelineState?.timelines)
@@ -234,6 +302,7 @@ export function rebindSavePackage(save, gameId) {
     rebindMedia(story.player);
   }
   if (Array.isArray(snapshot.characters)) snapshot.characters.forEach(rebindMedia);
+  if (snapshot.world?.cover) snapshot.world.cover = media(snapshot.world.cover);
   if (snapshot.timelineState?.gameId === oldId) snapshot.timelineState.gameId = gameId;
   if (snapshot.presentation?.audio?.bgmId) snapshot.presentation.audio.bgmId = media(snapshot.presentation.audio.bgmId);
   return snapshot;

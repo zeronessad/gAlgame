@@ -7,7 +7,7 @@ import { applySaveTimelineState, buildScriptHistory, canRollbackScript, deriveGa
 import { buildMessages, clearStoryStage, collectActiveWorldEntries, commitTurn, demoTurn, initialState, makeSave, parseTurn, resolveCharacterSprite, restoreSave, rollback } from '../src/engine.js';
 import { characterTimelineMemories } from '../src/story-memory.js';
 import { classifyMedia, gameMediaRows, mediaReference, parseMediaReference, resolveMediaIssue } from '../src/game-media.js';
-import { activeStageSnapshot, addSave, detectPlotTurningPoint, rebindSavePackage, saveKind, stageTimelineSource } from '../src/story-save.js';
+import { activeStageSnapshot, addSave, detectPlotTurningPoint, rebindSavePackage, resolveSavePackage, saveKind, savedPackageKey, stageTimelineSource } from '../src/story-save.js';
 import { XP3_MAGIC, inspectXp3, unpackRpa, unpackXp3 } from '../plugins/galgame-unpacker/game-archives.js';
 import { createZip, readZip } from '../src/zip.js';
 
@@ -92,6 +92,69 @@ test('stage reset clears live memory and each save restores its own memory and s
   assert.equal(state.story.memoryCursor, undefined);
 });
 
+test('repairing missing media keeps old saves readable without accepting different scripts or guessing between copies', async () => {
+  const state = initialState();
+  const game = await importGame(createFiles([['script.json', JSON.stringify(data)], ['bg/other.png', 'bg']]), { title: '缺图的信' });
+  game.id = 'repair';
+  state.games[game.id] = game;
+  openGameTimeline(state, game);
+  replayStep(state, game);
+  const old = makeSave(state, '补图前');
+  const originalKey = savedPackageKey(game);
+  const [bg, sprite] = ['bg', 'portrait'].map(role => Object.keys(game.manifest.mediaIssues).find(id => game.manifest.mediaIssues[id].role === role));
+  const other = Object.values(game.manifest.assets)[0];
+  game.manifest = resolveMediaIssue(game.manifest, bg, other);
+  assert.notEqual(savedPackageKey(game), originalKey, 'installation still distinguishes different media');
+  restoreWorkspaceSnapshot(state, old);
+  assert.equal(state.story.nodeId, 'choose');
+  const half = makeSave(state, '补图中');
+  const legacyHalf = structuredClone(half);
+  delete legacyHalf.package.sourceKey;
+  const added = 'media/other/补传/unique/sprite.png';
+  game.manifest = resolveMediaIssue({ ...game.manifest, assets: { ...game.manifest.assets, [added]: added } }, sprite, added);
+  const copy = structuredClone({ ...game, id: 'new' });
+  state.games = { new: copy };
+  for (const save of [old, half, legacyHalf]) {
+    restoreWorkspaceSnapshot(state, save);
+    assert.equal(state.story.gameId, 'new');
+    assert.equal(state.story.sourceStage.bg, bg);
+    assert.equal(state.story.choices.length, 2);
+  }
+  assert.equal(old.package.key, originalKey);
+  assert.equal(resolveSavePackage(old, { new: copy, exact: { ...copy, id: 'exact', manifest: {
+    ...copy.manifest, assets: { [other]: other } } } }).id, 'exact');
+  assert.equal(resolveSavePackage(old, { new: copy, alternate: { ...copy, id: 'alternate',
+    manifest: { ...copy.manifest, assets: { ...copy.manifest.assets, [bg]: added } } } }), null);
+  const changed = structuredClone(copy);
+  changed.graph.nodes[0].text = '另一版剧本';
+  assert.equal(resolveSavePackage(half, { new: changed }), null);
+  assert.equal(resolveSavePackage(legacyHalf, { new: changed }), null);
+  const differentBinding = structuredClone(copy);
+  differentBinding.manifest.assets[bg] = other.replace(/\.png$/, '.jpg');
+  assert.equal(resolveSavePackage(legacyHalf, { new: differentBinding }), null);
+  const unrelated = { ...copy, manifest: { ...copy.manifest, assets: { ...copy.manifest.assets, other: 'media/bg/different.png' } } };
+  assert.equal(resolveSavePackage(old, { new: unrelated }), null);
+});
+
+test('旧版补图存档按上传次序校验，支持空素材库和中文路径', () => {
+  const game = { id: 'g', graph: { nodes: [{ id: 'a', bg: 'media-ref-2' }] },
+    manifest: { entryNodeId: 'a', assets: {}, mediaIssues: {
+      'media-ref-1': { role: 'bg' }, 'media-ref-2': { role: 'bg' }
+    } } };
+  const upload = (id, name) => {
+    const path = 'media/other/补传/示例/' + name + '.png';
+    game.manifest = resolveMediaIssue({ ...game.manifest, assets: { ...game.manifest.assets, [path]: path } }, id, path);
+  };
+  upload('media-ref-2', '雨夜');
+  delete game.manifest.repairedMediaIds;
+  const save = { story: { gameId: game.id }, package: { key: savedPackageKey(game) } };
+  upload('media-ref-1', '清晨');
+  assert.equal(resolveSavePackage(save, { g: game }), game);
+  const other = structuredClone(game);
+  other.graph.nodes[0].bg = 'media-ref-1';
+  assert.equal(resolveSavePackage(save, { g: other }), null);
+});
+
 test('restores the original scene and its choices when the same package was reimported', async () => {
   const game = { ...await sample(), timelines: [], exploredNodeIds: [] };
   const state = initialState();
@@ -100,6 +163,13 @@ test('restores the original scene and its choices when the same package was reim
   replayStep(state, game);
   replayStep(state, game, 0);
   state.characters[0].portrait = mediaReference(game.id, 'media/sprites/澄.png');
+  state.characters[0].cover = state.characters[0].portrait;
+  state.world.cover = mediaReference(game.id, 'media/bg/站台.png');
+  for (const kind of ['image', 'tts', 'decision']) {
+    state.characters[0][kind + 'WorkflowId'] = `pack-${game.id}-actor-${kind}`;
+  }
+  state.story.player.cover = mediaReference('other', 'media/bg/player.png');
+  state.story.player.ttsWorkflowId = 'personal-voice';
   const snapshot = makeSave(state, '收信路线');
   const replacement = { ...await sample(), id: 'reimported', timelines: [], exploredNodeIds: [] };
   state.games = { [replacement.id]: replacement };
@@ -112,6 +182,15 @@ test('restores the original scene and its choices when the same package was reim
   assert.equal(state.story.flags.trust, 2);
   assert.equal(state.story.sourceStage.bg, game.graph.nodes[0].bg);
   assert.equal(state.characters[0].portrait, mediaReference(replacement.id, 'media/sprites/澄.png'));
+  assert.equal(state.characters[0].cover, state.characters[0].portrait);
+  assert.equal(state.world.cover, mediaReference(replacement.id, 'media/bg/站台.png'));
+  assert.equal(snapshot.world.cover, mediaReference(game.id, 'media/bg/站台.png'));
+  for (const kind of ['image', 'tts', 'decision']) {
+    assert.equal(state.characters[0][kind + 'WorkflowId'], `pack-${replacement.id}-actor-${kind}`);
+    assert.equal(snapshot.characters[0][kind + 'WorkflowId'], `pack-${game.id}-actor-${kind}`);
+  }
+  assert.equal(state.story.player.cover, mediaReference('other', 'media/bg/player.png'));
+  assert.equal(state.story.player.ttsWorkflowId, 'personal-voice');
   assert.equal(snapshot.story.gameId, game.id);
   assert.equal(staged().replayHistory.at(-1).nodeId, 'choose');
 

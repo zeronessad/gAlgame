@@ -6,7 +6,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { server } from '../server.mjs';
 import { withFileServer } from './isolated-server.mjs';
-import { listModels, generateText, streamText, generateTextWithMcpTools, generateImage, generateImages, processImageExternal, generateSpeech, processAudioExternal } from '../src/providers.js';
+import { listModels, generateText, streamText, generateTextWithMcpTools, generateImage, generateImages, processImageExternal, generateSpeech, enrollVoice, processAudioExternal } from '../src/providers.js';
+import { samplingOptions } from '../src/dialogue-settings.js';
 const config = { protocol: 'openai', baseUrl: 'https://provider.example/v1', model: 'test-model', apiKey: 'test-only-placeholder' };
 const messages = [{ role: 'system', content: 'system' }, { role: 'user', content: 'hello' }];
 const json = obj => new Response(JSON.stringify(obj), { headers: { 'content-type': 'application/json' } });
@@ -470,4 +471,29 @@ test('custom-http smart auto-detection handles SD WebUI (+LoRA), ComfyUI graph +
     return new Response('FISH', { headers: { 'content-type': 'audio/wav' } });
   });
   assert.equal(Buffer.from(fish.bytes).toString(), 'FISH');
+});
+
+test('stage JSON is scoped to supported hosts and a blank output limit is omitted', async () => {
+  const plan = { ...config, baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1' };
+  for (const [target, stageJson, expected] of [[plan, true, 'json_object'], [plan, false, undefined], [config, true, undefined]]) {
+    const opts = samplingOptions({defaultDialoguePreset:{maxTokens:null}});
+    await generateText(target,[{role:'user',content:'JSON'}],
+      {...opts,stageJson},null,async (_,req) => {
+        const body = JSON.parse(req.body);
+        assert.equal('max_tokens' in body,false);
+        assert.equal(body.response_format?.type, expected);
+        return Response.json({choices:[{message:{content:'ok'}}]});
+      });
+  }
+});
+
+test('voice enrollment sends a data URI and returns only the new voice id',async()=>{
+  const payload={model:'qwen-audio-3.0-tts-plus',audio:'data:audio/wav;base64,YQ==',apiKey:'test'};
+  const result=await enrollVoice(payload,null,async(url,req)=>{
+    assert.equal(new URL(url).hostname,'dashscope.aliyuncs.com');
+    assert.equal(JSON.parse(req.body).input.audio,payload.audio);
+    return Response.json({output:{voice_id:'new-voice'}});
+  });
+  assert.deepEqual(result,{voice:'new-voice'});
+  await assert.rejects(enrollVoice({...payload,plan:true},null,async()=>Response.json({},{status:404})),/复刻模型/);
 });

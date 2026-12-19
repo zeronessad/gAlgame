@@ -498,13 +498,15 @@ export function findBoundImageWorkflow(workflows = [], kind, targetId, gameMedia
 }
 
 export function resolveImageWorkflowForTask(settings, { kind = 'background', character = null, packId = '', explicitWorkflowId = '' } = {}) {
-  const workflows = ensureImageWorkflowsState(settings);
+  // Reading a card should not replace every graph and preset in the editor.
+  const workflows = Array.isArray(settings?.imageWorkflows) && settings.imageWorkflows.some(wf => wf?.id === DEFAULT_IMAGE_WORKFLOW_ID)
+    ? settings.imageWorkflows : ensureImageWorkflowsState(settings);
   const byId = id => workflows.find(w => w.id === id) || null;
   if (explicitWorkflowId) {
     const explicit = byId(explicitWorkflowId);
     if (explicit) return { workflow: explicit, source: 'explicit' };
   }
-  if ((kind === 'portrait' || (kind === 'cg' && character?.imageWorkflowId?.startsWith('pack-'))) && character) {
+  if (character && character.imageWorkflowId !== null && (kind === 'portrait' || (kind === 'cg' && character.imageWorkflowId?.startsWith('pack-')))) {
     const charById = character.imageWorkflowId ? byId(character.imageWorkflowId) : null;
     if (charById) return { workflow: charById, source: 'character' };
     const charByBinding = findBoundImageWorkflow(workflows, 'character', character.id, character.gameMediaId);

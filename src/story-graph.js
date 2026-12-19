@@ -319,11 +319,24 @@ export function advanceReplay(game, current, choiceIndex) {
   return stepReplay(game, { ...structuredClone(rest), path: path.slice() }, choice);
 }
 
-function withSharedInterludes(cursor, source) {
-  if (!source?.interludes?.length) return cursor;
+function sharedPathLength(cursor, source) {
   let shared = 0;
   while (shared < cursor.path.length && cursor.path[shared] === source.path[shared]
     && cursor.choiceIndices?.[shared - 1] === source.choiceIndices?.[shared - 1]) shared++;
+  return shared;
+}
+
+// A node sequence alone cannot identify the route if several choices lead
+// to the same scene but change different flags.
+export function isReplayPrefix(previous, current) {
+  return Array.isArray(previous?.path) && previous.path.length > 0
+    && previous.path.length < current.path.length && previous.nodeId === previous.path.at(-1)
+    && sharedPathLength(previous, current) === previous.path.length;
+}
+
+function withSharedInterludes(cursor, source) {
+  if (!source?.interludes?.length) return cursor;
+  const shared = sharedPathLength(cursor, source);
   cursor.interludes = structuredClone(source.interludes.filter(entry =>
     entry.pathIndex < shared && cursor.path[entry.pathIndex] === entry.nodeId));
   return cursor;
@@ -398,8 +411,8 @@ export function jumpReplay(game, target) {
   const activePath = source?.path || [];
   const index = activePath.lastIndexOf(target);
   if (index >= 0) {
-    const cached = game.replayHistory?.findLast(c => c.nodeId === target && c.path.length === index + 1
-      && c.path.every((id, i) => id === activePath[i]));
+    const cached = game.replayHistory?.findLast(c => c.nodeId === target && c.path?.length === index + 1
+      && isReplayPrefix(c, source));
     if (cached) return withSharedInterludes(structuredClone(cached), source);
     const replay = replayReachedNode(game, activePath, target);
     if (replay) return replay;

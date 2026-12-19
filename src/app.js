@@ -1,7 +1,7 @@
 import { readJsonEvents, STREAM_LIMIT, checkStreamSize } from './stream-events.js';
 import { registerModelPicker } from './model-picker.js';
 import { icon as I } from './icons.js';
-import { installCharacterFlows, prepareCharacterFlows, exportCharacterFlows } from './package-workflows.js';
+import { installCharacterFlows, prepareCharacterFlows, exportCharacterFlows, setCardWorkflow, clearDeletedWorkflow } from './package-workflows.js';
 import { CUSTOM_FONT_FAMILY, PRESET_FONT_FAMILY, FONT_ACCEPT, fontChoices, loadCustomFace, normalizeFontChoice } from './fonts.js';
 import { animateElement, imageReady, motionEnabled, revealContent, revealPage, toggleRail, syncStageBackgroundAspect, updateStageBackground, updateStageCast } from './motion.js';
 import {
@@ -194,6 +194,12 @@ function activePlayerInfo(state = S) {
     return {
       id: card.id,
       name: card.name,
+      gameMediaId: card.gameMediaId,
+      packageRoleId: card.packageRoleId,
+      ttsWorkflowId: card.ttsWorkflowId,
+      imageWorkflowId: card.imageWorkflowId,
+      decisionWorkflowId: card.decisionWorkflowId,
+      voice: card.voice,
       age: card.age,
       subtitle: card.subtitle,
       bio: card.subtitle,
@@ -521,6 +527,7 @@ function clearPendingStageSave() {
 async function savePlaybackProgress({ scriptLine = false } = {}) {
   if (scriptLine && stageSaveTimer === undefined) {
     try {
+      await saveWrite;
       const { configError, playbackOnly } = await persistPlayback(S);
       if (!playbackOnly) {
         configWarning = configError ? '连接配置未同步。' + configError.message : '';
@@ -2688,7 +2695,7 @@ async function launchCustomStory(proj, { fresh = true, startNodeId = '', workflo
 
   if (!fresh && proj.snapshot?.story) {
     if (S.story.storyProjectId !== proj.id || !isStoryActive()) await restoreWorkspaceSave(proj.snapshot);
-    await save();
+    else await save();
     view = 'play';
     render(true);
     syncStageAudio();
@@ -3958,7 +3965,6 @@ function configureWorkspaceFromGame(game, state) {
     if (activate && (!state.activeUserCardId || !state.userCards.some(u => u.id === state.activeUserCardId))) {
       state.activeUserCardId = card.id;
     }
-    if (activate) state.story.player = activePlayerInfo(state);
   }
   if (!game.manifest?.assetOnly && state.settings.audio?.bgmId && parseMediaReference(state.settings.audio.bgmId)) {
     state.settings.audio = { ...DEFAULT_AUDIO_SETTINGS, ...(state.settings.audio || {}), bgmId: '' };
@@ -3976,7 +3982,10 @@ async function commitGameInstall(item, media, { update = false, includeFlows = t
     const staged = stageGameInstall(S, item);
     if (!update) configureWorkspaceFromGame(item, staged);
     installCharacterFlows(staged, item, flows);
-    if (!update && !item.manifest.assetOnly) openGameTimeline(staged, item);
+    if (!update && !item.manifest.assetOnly) {
+      if (item.lore?.protagonist?.name) staged.story.player = activePlayerInfo(staged);
+      openGameTimeline(staged, item);
+    }
     else archiveTimeline(staged, staged.games);
     clearPendingStageSave();
     await persist(staged);
@@ -5205,9 +5214,7 @@ function mountConnectionsImageWorkflow() {
           onConfirm: async () => {
             confirmed = true;
             S.settings.imageWorkflows = S.settings.imageWorkflows.filter(w => w.id !== cur.id);
-            for (const c of [...(S.characters || []), ...(S.characterLibrary || [])]) {
-              if (c.imageWorkflowId === cur.id) delete c.imageWorkflowId;
-            }
+            clearDeletedWorkflow(S, 'image', cur);
             for (const [k, v] of Object.entries(S.settings.assetWorkflowBindings || {})) {
               if (v === cur.id) delete S.settings.assetWorkflowBindings[k];
             }
@@ -5296,7 +5303,7 @@ function mountConnectionsImageWorkflow() {
           if (wf.binding?.kind !== 'character') return [];
           const cards = [...S.characters, ...S.characterLibrary, ...(S.userCards || [])];
           const bound = cards.find(c => c.imageWorkflowId === wf.id)
-            || cards.find(c => !c.imageWorkflowId && matchesWorkflowTarget(wf, 'character', c.id, c.gameMediaId));
+            || cards.find(c => c.imageWorkflowId === undefined && matchesWorkflowTarget(wf, 'character', c.id, c.gameMediaId));
           return workflowCharacterImages(wf, [bound]);
         },
         apiCall: api,
@@ -5447,9 +5454,7 @@ function mountConnectionsTtsWorkflow() {
           onConfirm: async () => {
             confirmed = true;
             S.settings.ttsWorkflows = S.settings.ttsWorkflows.filter(w => w.id !== cur.id);
-            for (const c of [...(S.characters || []), ...(S.characterLibrary || [])]) {
-              if (c.ttsWorkflowId === cur.id) delete c.ttsWorkflowId;
-            }
+            clearDeletedWorkflow(S, 'tts', cur);
             S.settings.activeTtsWorkflowId = DEFAULT_TTS_WORKFLOW_ID;
             if (await save()) toast(`已删除语音工作流「${cur.name}」`);
             resolve(true);
@@ -6197,9 +6202,7 @@ function doGameImport(files, form) {
       }
       stopSpeech();
       finishTyping();
-      await restoreWorkspaceSave(snapshot);
-      await replaceSaves(saves => addSave(saves, snapshot));
-      await save();
+      await restoreWorkspaceSave(snapshot, { addToLibrary: true });
       modal.close();
       view = 'play';
       render(true);
@@ -6499,14 +6502,35 @@ async function installPlugin(plugin, destination) {
   toast(message);
 }
 
-async function restoreWorkspaceSave(snapshot) {
-  restoreWorkspaceSnapshot(S, snapshot);
+// Serialize stage/library changes with manual saves. Only publish the draft
+// after the transaction completes, so a failed import can safely be retried.
+function commitWorkspaceChange(prepare, options) {
+  const write = saveWrite.then(async () => {
+    const base = { ...S };
+    const draft = await prepare(base);
+    // A quick save may overlap another line or a settings edit. Only replace
+    // the fields staged by this operation, not every field from its snapshot.
+    const changed = Object.keys(draft).filter(key => draft[key] !== base[key]);
+    await persist(draft, options);
+    for (const key of changed) S[key] = draft[key];
+  });
+  saveWrite = write.catch(() => {});
+  return write;
+}
+
+async function restoreWorkspaceSave(snapshot, { addToLibrary = false } = {}) {
+  await commitWorkspaceChange(async state => {
+    const draft = { ...state, theme: { ...state.theme }, settings: { ...state.settings } };
+    restoreWorkspaceSnapshot(draft, snapshot);
+    draft.theme.fontFamily = normalizeFontChoice(draft.theme.fontFamily, Boolean(customFont));
+    if (draft.theme.fontFamily === 'loli' && !await hasPresetFont()) draft.theme.fontFamily = 'serif';
+    if (addToLibrary) draft.saves = addSave(state.saves, snapshot);
+    return draft;
+  });
   if (editingStoryTarget) {
     editingStoryTarget.selectedNodeId = null;
     editingStoryTarget.selectedEdge = null;
   }
-  S.theme.fontFamily = normalizeFontChoice(S.theme.fontFamily, Boolean(customFont));
-  if (S.theme.fontFamily === 'loli' && !await hasPresetFont()) S.theme.fontFamily = 'serif';
   lastSourceCue = '';
   await refreshGameMedia();
   await syncLibraryStage();
@@ -6520,26 +6544,14 @@ async function loadSaveRecord(id, { stayOnTimeline = false } = {}) {
   stopSpeech();
   finishTyping();
   await restoreWorkspaceSave(snapshot);
-  const saved = await save();
   if (!stayOnTimeline) view = 'play';
   render(true);
   window.scrollTo({ top: 0, behavior: 'instant' });
-  if (saved) toast('存档读取完成');
+  toast('存档读取完成');
 }
 
 function replaceSaves(update) {
-  const write = saveWrite.then(async () => {
-    const previous = S.saves;
-    const saves = update(previous);
-    S.saves = saves;
-    try { await persist(S); }
-    catch (error) {
-      if (S.saves === saves) S.saves = previous;
-      throw error;
-    }
-  });
-  saveWrite = write.catch(() => {});
-  return write;
+  return commitWorkspaceChange(state => ({ ...state, saves: update(state.saves) }));
 }
 
 async function recordManualSave() {
@@ -10589,10 +10601,11 @@ document.addEventListener('click', async event => {
           else setLibraryFolder('characters', characterFolderKey(target));
         }
       }
-      const otherList = scope === 'library' ? S.characters : S.characterLibrary;
-      const related = otherList.find(item => sameCharacter(item, target));
-      const pairedGame = target.gameMediaId ? S.games?.[target.gameMediaId] : null;
-      const gameChar = pairedGame?.lore?.characters?.find(item => item.id === target.id && item.name === target.name);
+      const prop = isTts ? 'ttsWorkflowId' : 'imageWorkflowId';
+      const bindCallback = wfId => {
+        setCardWorkflow(S, target, isTts ? 'tts' : 'image', wfId, scope === 'persona');
+        if (form?.elements?.[prop]) form.elements[prop].value = wfId;
+      };
       if (isTts) {
         await openDedicatedTtsWorkflow({
           targetId: target.id, gameMediaId: target.gameMediaId,
@@ -10602,12 +10615,7 @@ document.addEventListener('click', async event => {
           defaultVoice: (form?.elements?.voice?.value || target.voice || '').trim(),
           returnView: view,
           returnLabel: view === 'characters' ? '返回角色库' : '返回角色',
-          bindCallback: wfId => {
-            target.ttsWorkflowId = wfId;
-            if (related) related.ttsWorkflowId = wfId;
-            if (gameChar) gameChar.ttsWorkflowId = wfId;
-            if (form?.elements?.ttsWorkflowId) form.elements.ttsWorkflowId.value = wfId;
-          }
+          bindCallback
         });
       } else {
         await openDedicatedImageWorkflow({
@@ -10618,12 +10626,7 @@ document.addEventListener('click', async event => {
           legacyOverride: target.modelOverrides?.image,
           returnView: view,
           returnLabel: view === 'characters' ? '返回角色库' : '返回角色',
-          bindCallback: wfId => {
-            target.imageWorkflowId = wfId;
-            if (related) related.imageWorkflowId = wfId;
-            if (gameChar) gameChar.imageWorkflowId = wfId;
-            if (form?.elements?.imageWorkflowId) form.elements.imageWorkflowId.value = wfId;
-          }
+          bindCallback
         });
       }
       return;
@@ -10637,19 +10640,13 @@ document.addEventListener('click', async event => {
       const list = cardListForScope(scope);
       const target = idx >= 0 ? list[idx] : null;
       if (form?.elements?.[prop]) form.elements[prop].value = '';
-      if (target) {
-        delete target[prop];
-        const otherList = scope === 'library' ? S.characters : S.characterLibrary;
-        const related = otherList.find(item => sameCharacter(item, target));
-        if (related) delete related[prop];
-      }
+      if (target) setCardWorkflow(S, target, isTts ? 'tts' : 'image', null, scope === 'persona');
       const lbl = form?.querySelector(isTts ? '#char-tts-wf-status-label' : '#char-wf-status-label');
       if (lbl) lbl.textContent = isTts
         ? '当前跟随默认全局语音工作流；点击右侧按钮将在语音合成画布保存一条以该角色命名的专属语音流。'
         : '当前跟随全局默认图片工作流；点击右侧按钮将在图片工作流画布保存一条以该角色命名的专属工作流。';
       el.hidden = true;
-      await save();
-      toast(`已恢复跟随默认全局${isTts ? '语音' : '图片'}工作流`);
+      if (await save()) toast(`已恢复跟随默认全局${isTts ? '语音' : '图片'}工作流`);
       return;
     }
     if (action === 'refine-prompt') {
@@ -12072,28 +12069,44 @@ document.addEventListener('submit', async event => {
       return;
     }
     if (form.matches('[data-game-binding]')) {
-      const game = S.games[data.gameId];
-      let manifest = game.manifest;
-      const issue = manifest.mediaIssues[data.issueId];
-      let path = data.path;
-      if (data.replacement?.size) {
-        const name = data.replacement.name.replace(/[^\p{L}\p{N}._ -]/gu, '_');
-        path = `media/other/补传/${uid()}/${name}`;
-        if (!supportsMediaRole(path, issue.role)) throw new Error('补传素材的类型与剧本引用不匹配');
-        manifest = { ...manifest, assets: { ...manifest.assets, [path]: path }, mediaCatalog: { ...manifest.mediaCatalog, [path]: { source: name, roles: [] } } };
-        await putGameMedia(game.id, new Map([[path, new Blob([data.replacement], { type: mediaType(path) })]]));
+      const submit = form.querySelector('[type="submit"]');
+      if (submit.disabled) return;
+      submit.disabled = true;
+      try {
+        const game = S.games[data.gameId];
+        let manifest = game.manifest;
+        const issue = manifest.mediaIssues[data.issueId];
+        if (!issue) throw new Error('此引用已处理，请重新核对素材');
+        let path = data.path;
+        let addMedia;
+        if (data.replacement?.size) {
+          const name = data.replacement.name.replace(/[^\p{L}\p{N}._ -]/gu, '_');
+          path = `media/other/补传/${uid()}/${name}`;
+          if (!supportsMediaRole(path, issue.role)) throw new Error('补传素材的类型与剧本引用不匹配');
+          // Detach the Android file-picker URI before starting the transaction.
+          const blob = new Blob([await data.replacement.arrayBuffer()], { type: mediaType(path) });
+          addMedia = { gameId: game.id, path, blob };
+          manifest = { ...manifest, assets: { ...manifest.assets, [path]: path }, mediaCatalog: { ...manifest.mediaCatalog, [path]: { source: name, roles: [] } } };
+        }
+        if (!path) throw new Error('请选择要绑定的素材');
+        if (!form.isConnected || !modal.open) return;
+        const repaired = { ...game, manifest: resolveMediaIssue(manifest, data.issueId, path), lore: { ...game.lore } };
+        await commitWorkspaceChange(state => {
+          if (state.games[game.id] !== game || busy) throw new Error('作品已变更，请重新核对素材');
+          const draft = stageGameInstall(state, repaired);
+          const rows = rowsForGame(repaired);
+          repaired.lore.characters = attachGameVariants(repaired, game.lore.characters, rows);
+          syncGameLibraryCards(repaired, { state: draft });
+          if (draft.story.gameId === game.id) draft.characters = attachGameVariants(repaired, draft.characters, rows);
+          archiveTimeline(draft, draft.games);
+          return draft;
+        }, { addMedia });
+        if (sourceGame()?.id === game.id) await refreshGameMedia();
+        render();
+        if (form.isConnected && modal.open) gameBindingReview(repaired);
+      } finally {
+        submit.disabled = false;
       }
-      if (!path) throw new Error('请选择要绑定的素材');
-      game.manifest = resolveMediaIssue(manifest, data.issueId, path);
-      game.lore.characters = attachGameVariants(game, game.lore.characters);
-      syncGameLibraryCards(game);
-      if (sourceGame()?.id === game.id) {
-        S.characters = attachGameVariants(game, S.characters);
-        await refreshGameMedia();
-      }
-      await save();
-      render();
-      gameBindingReview(game);
       return;
     }
     if (form.id === 'game-import-form') {
@@ -12348,13 +12361,11 @@ document.addEventListener('submit', async event => {
         unitIds: new FormData(form).getAll('characterUnit'),
         modelOverrides
       };
-      if (!nextImageWorkflowId) delete payload.imageWorkflowId;
-      if (!nextTtsWorkflowId) delete payload.ttsWorkflowId;
+      if (!nextImageWorkflowId && existing.imageWorkflowId !== null) delete payload.imageWorkflowId;
+      if (!nextTtsWorkflowId && existing.ttsWorkflowId !== null) delete payload.ttsWorkflowId;
       if (!cover) delete payload.cover;
       const c = isPersona ? normalizeUnifiedCard(payload) : validateCharacter(payload);
       c.modelOverrides = modelOverrides;
-      if (nextImageWorkflowId) c.imageWorkflowId = nextImageWorkflowId; else delete c.imageWorkflowId;
-      if (nextTtsWorkflowId) c.ttsWorkflowId = nextTtsWorkflowId; else delete c.ttsWorkflowId;
       if (cover) c.cover = cover;
       if (existing.directChat) c.directChat = clone(existing.directChat);
       if (existing.group) c.group = existing.group;
@@ -12384,7 +12395,7 @@ document.addEventListener('submit', async event => {
           if (!target) return;
           const { group, directChat, ...profile } = c;
           Object.assign(target, clone(profile));
-          for (const key of ['imageWorkflowId', 'ttsWorkflowId', 'cover']) if (!c[key]) delete target[key];
+          for (const key of ['imageWorkflowId', 'ttsWorkflowId', 'cover']) if (!Object.hasOwn(c, key)) delete target[key];
         };
         if (scope === 'library') {
           for (const staged of S.characters) if (sameCharacter(staged, c)) syncPaired(staged);

@@ -172,3 +172,15 @@ test('memory presets snapshot a single workflow family without touching API sett
   assert.equal(applyMemoryPreset(prefs, vector.id, emptyPreset.id), true);
   assert.equal(prefs.stageOutput.workflowId, '');
 });
+
+test('local lexical recall ranks Chinese text without external calls', async () => {
+  const recall = createVectorRecall(()=>assert.fail('network'));
+  const result = await recall.recall({localLexical:true,topK:1},'stage','喜欢音乐。\n周末在桥头散步。','桥头散步');
+  assert.match(result,/桥头/);
+  assert.doesNotMatch(result,/音乐/);
+});
+
+test('missing plan embedding model explains how to configure independent API',async()=>{
+  const baseUrl = 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+  await assert.rejects(generateEmbeddings({baseUrl,model:'test'},['hi'],null,async()=>Response.json({}, {status:404})),/向量 API/);
+});

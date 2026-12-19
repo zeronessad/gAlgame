@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { initialState, emptyStory, clearStoryStage, removeStageCharacters, clone, validateWorld, validateCharacter, isValidStoryFlagKey, storyFlagLabel, resolveStoryFlagKey, applyDelta, checkEnding, buildMessages, buildStoryHistoryEntries, collectSelectableCharacters, resolveCharacterCoverState, sanitizeNameColor, normalizeUnifiedCard, resolveSpeakerNameColor, resolveAutoInjectionProfile, buildAiAssistReplyMessages, buildLocalAssistReply, parseTurn, commitTurn, demoTurn, rollback, makeSave, restoreSave, cgPrompt, cleanWorkspace, pushStageCheckpoint, trimStageCheckpointsForSave, STAGE_CHECKPOINT_LIMIT, SAVED_CHECKPOINT_LIMIT } from '../src/engine.js';
+import { initialState, emptyStory, clearStoryStage, removeStageCharacters, clone, validateWorld, validateCharacter, isValidStoryFlagKey, storyFlagLabel, resolveStoryFlagKey, applyDelta, checkEnding, buildMessages, buildStoryHistoryEntries, collectSelectableCharacters, resolveCharacterCoverState, sanitizeNameColor, normalizeUnifiedCard, resolveSpeakerNameColor, resolveAutoInjectionProfile, buildAiAssistReplyMessages, buildLocalAssistReply, parseStageTurn, parseTurn, commitTurn, demoTurn, rollback, makeSave, restoreSave, cgPrompt, cleanWorkspace, pushStageCheckpoint, trimStageCheckpointsForSave, STAGE_CHECKPOINT_LIMIT, SAVED_CHECKPOINT_LIMIT } from '../src/engine.js';
 import { BGM_OFF, createAudioEngine } from '../src/audio.js';
 import { characterFixture, worldFixture } from './workspace-fixtures.mjs';
+
+test('only live stage replies recover plain speech and surrounding prose', () => {
+  assert.throws(() => parseTurn('小雨：好呀。'));
+  const line = parseStageTurn('小雨：好呀。');
+  assert.equal(line.speaker, '小雨');
+  assert.equal(line.text, '好呀。');
+  assert.deepEqual(line.delta, {});
+  assert.equal(parseStageTurn('明天见。','小林').speaker, '小林');
+  assert.equal(parseStageTurn('结果 {"text":"走吧"} 完毕').text, '走吧');
+  for (const raw of ['{"text":1}', '{"text":"坏', '', '<html>']) assert.throws(() => parseStageTurn(raw));
+});
 
 function storyState() {
   const s = initialState();

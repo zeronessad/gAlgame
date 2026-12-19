@@ -1,6 +1,6 @@
 export const uid = () => globalThis.crypto.randomUUID();
 import { characterTimelineMemories, historyVisibleTo, memorySourcePath, memoryUnlocked, recordTurnMemories, stageMemoryRecord, turnMemoryAudience } from './story-memory.js';
-import { activeStageSnapshot, isAutomaticSave, savedPackageKey, saveKind, scrubSavedModelKeys, stageTimelineSource } from './story-save.js';
+import { activeStageSnapshot, isAutomaticSave, savePackageReference, saveKind, scrubSavedModelKeys, stageTimelineSource } from './story-save.js';
 import { collectActivePluginCapabilities } from './plugins.js';
 import { ensureImageWorkflowsState, scrubImagePresetSecrets, scrubImageWorkflowSecrets } from './image-workflow.js';
 import { ensureTtsWorkflowsState, scrubTtsPresetSecrets, scrubTtsWorkflowSecrets } from './tts-workflow.js';
@@ -815,7 +815,8 @@ export function buildMessages(state, input, pluginCaps = null, stageContext = nu
 
   const pluginSystemHooks = (pluginCaps?.promptHooks || []).filter(h => h.position !== 'after_history').map(h => h.content).join('\n');
   const pluginPostHooks = (pluginCaps?.promptHooks || []).filter(h => h.position === 'after_history').map(h => h.content).join('\n');
-  const cleanChars = cast.map(({ portrait, reference, cover, modelOverrides, directChat, character_book, regex_scripts, extensions, expressions, actions, unitIds, system_prompt, post_history_instructions, mes_example, description, personality, ...c }) => {
+  const cleanChars = cast.map(({ portrait, reference, cover, modelOverrides, directChat, character_book, regex_scripts, extensions, expressions, actions, unitIds, system_prompt, post_history_instructions, mes_example, description, personality,
+    gameMediaId, packageRoleId, imageWorkflowId, ttsWorkflowId, decisionWorkflowId, voice, ...c }) => {
     const characterRenderer = cast.length === 1 ? renderer :
       createPromptRenderer(dialogueTemplateContext({ ...state, characters: cast }, c, input || ''), renderer);
     return {
@@ -852,7 +853,8 @@ export function buildMessages(state, input, pluginCaps = null, stageContext = nu
   const endingSummary = (world?.endings || []).length
     ? world.endings.map(e => `${e.title}${fork && e.description ? '（' + e.description + '）' : ''}[${e.mode === 'any' ? '任一' : '全部'}:${(e.conditions || []).map(c => `${storyFlagLabel(c.flag)}${c.op}${c.value}`).join('、')}]`).join('；')
     : '暂无';
-  const { position: _pPos, depth: _pDepth, avatar: _pAv, portrait: _pPort, reference: _pRef, cover: _pCov, expressions: _pExp, actions: _pAct, modelOverrides: _pMo, ...cleanPlayer } = story.player || {};
+  const { position: _pPos, depth: _pDepth, avatar: _pAv, portrait: _pPort, reference: _pRef, cover: _pCov, expressions: _pExp, actions: _pAct, modelOverrides: _pMo,
+    gameMediaId: _pGame, packageRoleId: _pRole, imageWorkflowId: _pImage, ttsWorkflowId: _pVoice, decisionWorkflowId: _pDecision, voice: _voice, ...cleanPlayer } = story.player || {};
   const playerInject = resolveAutoInjectionProfile(story.player, { usageRole: 'user', mode: story.mode || 'story', historyLength: recent.length });
   const castInject = resolveAutoInjectionProfile(actor || cast[0], { usageRole: 'character', mode: story.mode || 'story', historyLength: recent.length });
   const hasStageOutput = preset.id === DEFAULT_DIALOGUE_PRESET_ID
@@ -1639,7 +1641,7 @@ export function makeSave(state, label, meta = {}) {
   const kind = meta.kind || saveKind({ label });
   return scrubSavedModelKeys({ schema: SCHEMA, type: 'save', id: uid(), label, kind, at: new Date().toISOString(),
     ...(meta.turningKey ? { turningKey: meta.turningKey } : {}),
-    ...(game?.manifest && game.graph && { package: { title: game.manifest.title, key: savedPackageKey(game) } }),
+    ...(game?.manifest && game.graph && { package: savePackageReference(game) }),
     ...(timelineState && { timelineState }),
     story, world: clone(state.world), worldUnits: clone(state.world.factions || state.worldUnits || []),
     characters: clone(state.characters), subWorlds: clone(subWorlds), pluginSubWorlds: clone(pluginSubWorlds),

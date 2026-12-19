@@ -1,6 +1,6 @@
 import { gameMediaRows, mediaName } from './game-media.js';
 import { clone, defaultWorld, emptyStory, resolveCharacterSprite, restoreSave, validateCharacter, validateSubWorld, validateWorld } from './engine.js';
-import { advanceReplay, jumpReplay, replayNode, replayReachedNode, startReplay, visibleChoices } from './story-graph.js';
+import { advanceReplay, isReplayPrefix, jumpReplay, replayNode, replayReachedNode, startReplay, visibleChoices } from './story-graph.js';
 import { activeStageTimeline, rebindSavePackage, resolveSavePackage, scrubSavedModelKeys, stageTimelineSource } from './story-save.js';
 import { createStoryProject } from './story-studio.js';
 import { scopeLegacyStageMemory } from './story-memory.js';
@@ -524,7 +524,7 @@ export function restoreWorkspaceSnapshot(state, snapshot) {
     ...(game ? {
       timelines: clone(savedTimeline.timelines ?? game.timelines ?? []),
       replay: clone(savedTimeline.replay ?? next.story.sourceReplay ?? game.replay ?? null),
-      replayHistory: clone(savedTimeline.replayHistory ?? game.replayHistory ?? []),
+      replayHistory: clone(savedTimeline.replayHistory ?? []),
       exploredNodeIds: clone(savedTimeline.exploredNodeIds ?? next.story.sourceReplay?.path ?? [])
     } : {
       nodes: clone(savedTimeline.nodes ?? project.nodes ?? []),
@@ -548,11 +548,10 @@ export function restoreWorkspaceSnapshot(state, snapshot) {
     const exact = saved?.nodeId === target && Array.isArray(saved.path) && saved.path.at(-1) === target
       && Array.isArray(saved.stack) && saved.flags && Array.isArray(saved.stage?.sprites);
     const cursor = exact ? saved : jumpReplay({ ...game, replay: null, replayHistory: [] }, target);
-    stagedGame.replayHistory = stagedGame.replayHistory.filter(previous =>
-      Array.isArray(previous?.path) && previous.path.length < cursor.path.length && previous.path.every((node, index) => node === cursor.path[index]));
+    stagedGame.replayHistory = stagedGame.replayHistory.filter(previous => isReplayPrefix(previous, cursor));
     if (!stagedGame.replayHistory.length && cursor.path.length > 1) {
       const previousId = cursor.path.slice(0, -1).findLast(id => !replayNode(game, { nodeId: id })?.internal);
-      const previous = previousId && replayReachedNode(game, cursor.path.slice(0, -1), previousId);
+      const previous = previousId && replayReachedNode(game, cursor.path.slice(0, -1), previousId, cursor);
       if (previous) stagedGame.replayHistory.push(previous);
     }
     if (exact) {
@@ -571,7 +570,7 @@ export function restoreWorkspaceSnapshot(state, snapshot) {
     const timeline = { id, name: next.story.fork?.name || bound.label, nodeId: next.story.fork?.sourceNodeId || next.story.nodeId, story: clone(next.story) };
     const index = stagedGame.timelines.findIndex(item => item.id === id);
     if (index < 0) stagedGame.timelines.push(timeline);
-    else stagedGame.timelines[index] = timeline;
+    else stagedGame.timelines[index] = { ...stagedGame.timelines[index], story: timeline.story };
   }
   const { presentation, memorySettings } = bound;
   if (presentation?.theme) {
@@ -737,7 +736,7 @@ export function rollbackScriptTo(state, game, targetPathIndex) {
 
   if (targetPathIndex == null) {
     const previous = game.replayHistory?.pop();
-    if (previous) {
+    if (isReplayPrefix(previous, cursor)) {
       showReplay(state, game, restoreInterludes(previous, cursor));
       return true;
     }
@@ -753,17 +752,14 @@ export function rollbackScriptTo(state, game, targetPathIndex) {
   if (!targetNode || targetNode.internal) return false;
 
   const cached = (game.replayHistory || []).findLast(c =>
-    Array.isArray(c?.path) && c.path.length === prefix.length && c.path.every((id, i) => id === prefix[i]));
-  const targetCursor = cached ? clone(cached) : replayReachedNode(game, prefix, targetNodeId);
+    c.path?.length === prefix.length && isReplayPrefix(c, cursor));
+  const targetCursor = cached ? clone(cached) : replayReachedNode(game, prefix, targetNodeId, cursor);
   if (!targetCursor) return false;
 
-  game.replayHistory = (game.replayHistory || []).filter(previous =>
-    Array.isArray(previous?.path)
-    && previous.path.length < targetCursor.path.length
-    && previous.path.every((id, i) => id === targetCursor.path[i]));
+  game.replayHistory = (game.replayHistory || []).filter(previous => isReplayPrefix(previous, targetCursor));
   if (!game.replayHistory.length && targetCursor.path.length > 1) {
     const previousId = targetCursor.path.slice(0, -1).findLast(id => !replayNode(game, { nodeId: id })?.internal);
-    const previous = previousId && replayReachedNode(game, targetCursor.path.slice(0, -1), previousId);
+    const previous = previousId && replayReachedNode(game, targetCursor.path.slice(0, -1), previousId, targetCursor);
     if (previous) game.replayHistory.push(previous);
   }
   showReplay(state, game, restoreInterludes(targetCursor, cursor));
@@ -1108,8 +1104,13 @@ export function applyHijackStageDirection(state, game, result, input = '', { man
 }
 
 export function resolveForkCursor(state, game, nodeId) {
-  const sourcePath = state.story.gameId === game.id ? state.story.fork?.sourcePath : null;
-  return game.replay?.nodeId === nodeId ? game.replay : (sourcePath && replayReachedNode(game, sourcePath, nodeId, state.story.fork.sourceCursor)) || jumpReplay(game, nodeId);
+  const fork = state.story.gameId === game.id && state.story.fork;
+  if (fork?.sourceCursor?.nodeId === nodeId) return fork.sourceCursor;
+  if (fork?.sourcePath) {
+    const cursor = replayReachedNode(game, fork.sourcePath, nodeId, fork.sourceCursor);
+    if (cursor) return cursor;
+  }
+  return game.replay?.nodeId === nodeId ? game.replay : jumpReplay(game, nodeId);
 }
 
 export function forkGameTimeline(state, game, { name, instruction, nodeId, id = crypto.randomUUID(), draft = false }, cursor = resolveForkCursor(state, game, nodeId)) {
