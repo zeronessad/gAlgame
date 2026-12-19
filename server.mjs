@@ -196,7 +196,8 @@ export const server = http.createServer(async (req, res) => {
     }
     if (!['GET', 'HEAD'].includes(req.method)) return json(res, 405, { error: '不支持的方法' });
     if (pathname !== '/' && pathname !== '/index.html' && !/^\/(src|assets|plugins)\/[a-zA-Z0-9_./-]+$/.test(pathname)) return json(res, 404, { error: '文件不存在' });
-    if (pathname.includes('..') || pathname.includes('providers.js') || pathname.includes('android-bridge.js') || pathname.includes('desktop-') || pathname.includes('server-') || pathname.includes('/bin/') || pathname.endsWith('.mjs')) return json(res, 404, { error: '文件不存在' });
+    // Windows also resolves paths with different casing. Keep desktop tools off the web surface.
+    if (pathname.includes('..') || /providers\.js|android-bridge\.js|desktop-|server-|\/bin\/|\.(?:mjs|exe|dll)$/i.test(pathname)) return json(res, 404, { error: '文件不存在' });
     const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
     const absolute = path.resolve(ROOT, relative);
     if (!absolute.startsWith(ROOT + path.sep)) return json(res, 403, { error: '无效路径' });

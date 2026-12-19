@@ -1,0 +1,4 @@
+# Preserve the upstream checksums even on Windows checkouts with autocrlf.
+plugins/galgame-unpacker/bin/garbro-mod/** -text linguist-vendored
+plugins/galgame-unpacker/bin/garbro-mod/GameData/** binary
+plugins/galgame-unpacker/bin/garbro-mod/*.config whitespace=cr-at-eol

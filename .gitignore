@@ -15,6 +15,7 @@ android/debug.keystore
 /dist/
 /assets/fonts/
 /仅仅参考前端用/
+# Only the reviewed GARbro files in SHA256SUMS are tracked. Ignore local add-ons.
 /plugins/galgame-unpacker/bin/
 *.zip
 *.apk

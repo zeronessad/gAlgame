@@ -8,6 +8,8 @@ gAlgame 是一款本地优先的 AI 视觉小说工作台，支持桌面浏览�
 
 安装 [Node.js 22 或更高版本](https://nodejs.org/) 后，完整解压 WebUI。Windows 用户可以双击 `start-webui.bat`，其他系统在解压目录运行 `npm start`。更新已有项目时请保留本地 `config.json`。
 
+Windows 版 WebUI 已内置 [GARbro-Mod 1.0.2.3](https://github.com/crskycode/GARbro/releases/tag/GARbro-Mod-1.0.2.3)。从「插件库 → Galgame 通用解包器 → 打开解包器」选择文件或目录即可，无需单独安装插件或配置工具路径。已下载旧版 0.0.3 的用户可以重新下载上方 WebUI 压缩包。
+
 启动后可在[本机状态页](http://127.0.0.1:721/api/health)查看 WebUI 版本。更新代码后，重启本地服务并刷新页面即可。请沿用原来的主机名和端口，以便读取浏览器中的存档。
 
 也可以通过 Git 获取源码。WebUI 无需安装 npm 依赖。
@@ -59,6 +61,14 @@ npm test
 | `android/` | Android 应用外壳 |
 | `tests/` | 自动化测试 |
 
+### Windows 解包工具
+
+WebUI 压缩包和 Git 仓库都包含 Windows 命令行工具。请保留完整的 [`bin/garbro-mod/`](plugins/galgame-unpacker/bin/garbro-mod/) 目录，并确保系统已安装 [.NET Framework 4.7.2 或更高版本](https://dotnet.microsoft.com/download/dotnet-framework/net472)。本机服务会优先使用其中的 `GARbro.Console.exe` 和 `Image.Convert.exe` 处理支持的资源归档和图片。
+
+Android、macOS 和 Linux 可使用插件内置的跨平台解析功能。依赖 Windows 工具的资源可以先在 Windows 上处理，再把生成的作品 ZIP 导入其他设备。直接导入标准作品 ZIP 无需 GARbro。
+
+开发者可运行 `npm run pack:unpacker-plugin` 校验文件并生成独立插件包。详见[解包器安装与打包说明](plugins/galgame-unpacker/README.md)。
+
 ### Android
 
 [从 GitHub Releases 下载 APK](https://github.com/zeronessad/gAlgame/releases/latest)。
@@ -67,12 +77,11 @@ npm test
 
 安装 JDK 21 和 Android SDK，在 SDK Manager 中安装 Android SDK Platform 34 和 Build Tools 34.0.0。将 `JAVA_HOME` 和 `ANDROID_HOME` 指向工具目录，运行 `npm run build:apk`。APK 输出到本地 `dist/gAlgame.apk`。
 
-### 可选解包工具
-
-仓库提供解包插件源码。需要 Windows 外部解包适配器时，可自行从 [GARbro 上游](https://github.com/crskycode/GARbro) 获取工具，并在解包器中选择兼容的可执行文件。公开版内置 [Google Sans Flex](assets/bundled-fonts/google-sans-flex-OFL.txt) 和 [思源宋体](assets/bundled-fonts/noto-serif-sc-OFL.txt)，均按各自附带的 SIL OFL 许可分发。萝莉体可在「外观与主题」中导入。自行构建时，放入本地 `assets/fonts/loli.ttf` 的字体也会随 APK 打包。
-
 ## 许可证与素材
 
 本项目原创代码采用 [Apache License 2.0](LICENSE)。第三方代码及参考实现的署名见 [第三方声明](assets/third-party-notices.txt)，相应内容适用各自许可。
 
-公开仓库只发布源码与项目构建所需的资源。预打包作品、游戏素材、本地构建产物和内部工作文档保留在本地。请使用你有权导入和处理的内容。
+- GARbro-Mod 采用 [MIT 许可证](plugins/galgame-unpacker/bin/garbro-mod/LICENSE)。随附组件的版权、许可和来源见[桌面工具第三方声明](plugins/galgame-unpacker/bin/garbro-mod/THIRD-PARTY-NOTICES.txt)。WiX 的两个压缩库采用 MS-RL，已附[对应源码与许可证](plugins/galgame-unpacker/bin/garbro-mod/WiX-3.10.1-DTF-source.zip)。
+- 公开版内置 [Google Sans Flex](assets/bundled-fonts/google-sans-flex-OFL.txt) 和 [思源宋体](assets/bundled-fonts/noto-serif-sc-OFL.txt)，均按各自附带的 SIL OFL 许可分发。萝莉体可在「外观与主题」中导入。自行构建时，放入本地 `assets/fonts/loli.ttf` 的字体也会随 APK 打包。
+
+预打包作品、游戏素材、个人配置和内部工作文档保留在本地。请仅处理你有权使用的内容。

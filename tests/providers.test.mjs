@@ -250,7 +250,11 @@ test('HTTP boundary: static files, same-origin enforcement and complete local pr
     assert.equal(presetFont.headers.get('content-type'), 'font/ttf');
     assert.equal(new DataView(await presetFont.arrayBuffer()).getUint32(0), 0x00010000);
   }
-  for (const route of ['/server.mjs', '/src/providers.js', '/.git/config', '/package.json']) assert.equal((await fetch(root + route, { headers: { Host: host } })).status, 404);
+  for (const route of ['/server.mjs', '/src/providers.js', '/.git/config', '/package.json',
+    '/plugins/galgame-unpacker/bin/garbro-mod/GARbro.Console.exe',
+    '/plugins/galgame-unpacker/BIN/garbro-mod/GameData/Formats.dat']) {
+    assert.equal((await fetch(root + route, { headers: { Host: host } })).status, 404);
+  }
   const crossSite = await fetch(root + '/api/chat', { method: 'POST', headers: { ...headers, Origin: 'https://untrusted.example' }, body: '{}' }); assert.equal(crossSite.status, 403);
   assert.equal((await fetch(root + '/api/chat', { method: 'GET', headers })).status, 405);
   const chat = await fetch(root + '/api/chat', { method: 'POST', headers, body: JSON.stringify({ config: { protocol: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, model: 'local-test-model', apiKey: 'local-test-key' }, messages: [{ role: 'user', content: '你好' }], options: { temperature: 0.5, maxTokens: 256 } }) });

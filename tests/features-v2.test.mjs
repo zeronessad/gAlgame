@@ -9,6 +9,7 @@ import { importStoryFiles } from '../src/story-import.js';
 import { initialState, clone, validateCharacter, validateSubWorld, subWorldMatchesMainWorld, resolveCharacterSprite, collectActiveWorldEntries, buildMessages, extractPartialTurn, estimateAutoReadMs } from '../src/engine.js';
 import { characterFixture, secondCharacter } from './workspace-fixtures.mjs';
 import { server } from '../server.mjs';
+import { buildUnpackerPlugin } from '../scripts/pack-unpacker-plugin.mjs';
 
 const TEST_PLUGINS = [
   {
@@ -407,21 +408,8 @@ test('core importStoryFiles rejects raw commercial archive without unpacker plug
   assert.equal(result.game.manifest.title, 'Mock');
 });
 
-test('merged galgame-unpacker plugin bundles GARbro-Mod binaries, resolves them locally and imports quickly as a plugin zip', async t => {
+test('GARbro-Mod ships with both desktop tools, notices and corresponding WiX sources', async () => {
   const pluginDir = path.resolve('plugins/galgame-unpacker');
-  const zipPath = path.resolve('dist/plugins/gAlgame-unpacker-v1.0.0.zip');
-  try {
-    await fs.access(zipPath);
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    t.skip('Requires the optional locally packaged GARbro plugin');
-    return;
-  }
-  for (const exe of ['GARbro.Console.exe', 'Image.Convert.exe']) {
-    await fs.access(path.join(pluginDir, 'bin', 'garbro-mod', exe));
-  }
-  await assert.rejects(() => fs.access(path.resolve('解包工具')));
-
   if (process.platform === 'win32') {
     const { listDesktopTools } = await import('../plugins/galgame-unpacker/desktop-unpack.mjs');
     const tools = await listDesktopTools();
@@ -429,17 +417,21 @@ test('merged galgame-unpacker plugin bundles GARbro-Mod binaries, resolves them 
     assert.ok(tools.images.toLowerCase().endsWith(path.join('plugins', 'galgame-unpacker', 'bin', 'garbro-mod', 'image.convert.exe')));
   }
 
-  const diskZip = await fs.readFile(zipPath);
-  const names = Object.keys(await readZip(diskZip, { maxEntries: 2000, maxBytes: 256 * 1024 * 1024, filter: n => /^(?:manifest\.json|client\.js|desktop-unpack\.mjs|bin\/garbro-mod\/(?:GARbro\.Console|Image\.Convert)\.exe)$/.test(n) }));
-  assert.deepEqual(names.sort(), [
-    'bin/garbro-mod/GARbro.Console.exe',
-    'bin/garbro-mod/Image.Convert.exe',
-    'client.js',
-    'desktop-unpack.mjs',
-    'manifest.json'
-  ]);
-
-  const file = new File([diskZip], 'gAlgame-unpacker-v1.0.0.zip', { type: 'application/zip' });
+  // Test a fresh checkout rather than a stale local artifact in dist/.
+  const archive = await buildUnpackerPlugin();
+  const dir = 'bin/garbro-mod/';
+  const files = await readZip(archive, { filter: name => !name.startsWith(dir + 'GameData/') && !name.endsWith('.dll') });
+  for (const name of ['manifest.json', 'client.js', 'desktop-unpack.mjs', dir + 'GARbro.Console.exe', dir + 'Image.Convert.exe']) {
+    assert.ok(files[name]?.length, name);
+  }
+  const decode = bytes => new TextDecoder().decode(bytes);
+  assert.match(decode(files[dir + 'LICENSE']), /2014-2020 morkt/);
+  assert.match(decode(files[dir + 'THIRD-PARTY-NOTICES.txt']), /Microsoft Reciprocal License/);
+  const source = await readZip(files[dir + 'WiX-3.10.1-DTF-source.zip']);
+  for (const name of ['LICENSE.TXT', 'src/DTF/Libraries/Compression/ArchiveInfo.cs', 'src/DTF/Libraries/Compression.Cab/CabEngine.cs']) {
+    assert.ok(source[name]?.length, name);
+  }
+  const file = new File([archive], 'gAlgame-unpacker-v1.0.0.zip', { type: 'application/zip' });
   const started = Date.now();
   const imported = await importStoryFiles([file], { log: () => {} });
   assert.equal(imported.type, 'plugin');

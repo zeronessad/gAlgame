@@ -1,39 +1,45 @@
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packPluginZip } from '../src/plugins.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pluginDir = path.join(ROOT, 'plugins', 'galgame-unpacker');
+const tools = 'bin/garbro-mod/';
 const manifest = JSON.parse(await readFile(path.join(pluginDir, 'manifest.json'), 'utf8'));
-const IGNORED = new Set(['.DS_Store', 'Thumbs.db', 'manifest.json']);
 
-async function walk(dir, prefix = '') {
-  const out = [];
-  for (const entry of await readdir(path.join(dir, prefix), { withFileTypes: true })) {
-    if (IGNORED.has(entry.name)) continue;
-    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) out.push(...await walk(dir, rel));
-    else if (entry.isFile()) out.push(rel);
+// Ship only reviewed files. A developer's local tools and private files never
+// become part of the plugin just because they share a directory with it.
+export async function buildUnpackerPlugin() {
+  const files = {};
+  const sums = await readFile(path.join(pluginDir, tools, 'SHA256SUMS'), 'utf8');
+  files[tools + 'SHA256SUMS'] = sums;
+  for (const line of sums.trimEnd().split(/\r?\n/)) {
+    const match = /^([0-9a-f]{64})  ((?:(?:GameData|x86|x64)\/)?[\w.-]+)$/.exec(line);
+    if (!match || files[tools + match[2]]) throw new Error('GARbro 文件清单格式有误或条目重复');
+    const [, expected, name] = match;
+    const bytes = await readFile(path.join(pluginDir, tools, name));
+    if (createHash('sha256').update(bytes).digest('hex') !== expected) {
+      throw new Error('GARbro 文件校验失败：' + name);
+    }
+    files[tools + name] = bytes;
   }
-  return out;
+  for (const name of ['GARbro.Console.exe', 'Image.Convert.exe', 'GameData/Formats.dat',
+    'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'WiX-3.10.1-DTF-source.zip']) {
+    if (!files[tools + name]?.length) throw new Error('GARbro 缺少必要文件：' + name);
+  }
+  for (const name of ['README.md', ...manifest.bundleFiles]) {
+    files[name] = await readFile(path.join(pluginDir, name));
+  }
+  return packPluginZip(manifest, files);
 }
 
-// bin/ (GARbro-Mod) is bundled on purpose: the .zip is the only distribution channel for it,
-// because plugins/galgame-unpacker/bin is gitignored. Installing that .zip restores manifest
-// capabilities only; the executables must be placed under plugins/ by hand.
-const extraFiles = {};
-let totalBytes = 0;
-for (const rel of (await walk(pluginDir)).sort()) {
-  const bytes = await readFile(path.join(pluginDir, rel));
-  extraFiles[rel] = bytes;
-  totalBytes += bytes.length;
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const zip = await buildUnpackerPlugin();
+  const dir = path.join(ROOT, 'dist', 'plugins');
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, `${manifest.id}-v${manifest.version}.zip`);
+  await writeFile(file, zip);
+  console.log(`Packed unpacker plugin: ${file} (${(zip.length / 1048576).toFixed(1)} MB)`);
 }
-
-const zipBytes = await packPluginZip(manifest, extraFiles);
-const outDir = path.join(ROOT, 'dist', 'plugins');
-await mkdir(outDir, { recursive: true });
-const outFile = path.join(outDir, `${manifest.id}-v${manifest.version}.zip`);
-await writeFile(outFile, zipBytes);
-const mb = n => (n / 1048576).toFixed(1);
-console.log(`Packed unpacker plugin: ${outFile} (${mb(zipBytes.length)} MB zip, ${mb(totalBytes)} MB raw, ${Object.keys(extraFiles).length + 1} files)`);
