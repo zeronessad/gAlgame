@@ -1,20 +1,22 @@
 {
   "name": "galgame",
-  "version": "0.0.3",
+  "version": "1.0.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
   "description": "gAlgame · Local-first AI visual novel studio",
   "scripts": {
-    "dev": "node server.mjs",
-    "start": "node server.mjs",
-    "mcp": "node mcp-server.mjs",
-    "test": "node --test tests/*.test.mjs",
-    "pack:unpacker-plugin": "node scripts/pack-unpacker-plugin.mjs",
-    "pack:memory-services-plugin": "node scripts/pack-memory-services-plugin.mjs",
-    "pack:mcp-plugin": "node scripts/pack-mcp-plugin.mjs",
-    "build:apk": "node scripts/build-apk.mjs",
-    "check": "node scripts/check-syntax.mjs"
+    "dev": "node PC端/src/server.mjs",
+    "start": "node PC端/src/server.mjs",
+    "mcp": "node PC端/src/mcp-server.mjs",
+    "test": "cd 杂项/Public && node --test tests/*.test.mjs",
+    "pack:unpacker-plugin": "node 杂项/Public/scripts/pack-unpacker-plugin.mjs",
+    "pack:memory-services-plugin": "node 杂项/Public/scripts/pack-memory-services-plugin.mjs",
+    "pack:mcp-plugin": "node 杂项/Public/scripts/pack-mcp-plugin.mjs",
+    "build:apk": "node 手机端/mobile/scripts/build-apk.mjs",
+    "test:apk": "node 手机端/mobile/scripts/verify-apk.mjs",
+    "test:android-bridge": "node 手机端/mobile/scripts/verify-bridge.mjs",
+    "check": "node 杂项/Public/scripts/check-syntax.mjs"
   },
   "engines": { "node": ">=22" }
 }

@@ -1,0 +1,119 @@
+/* The form still owns its select. Use the same arrow in a panel, a compact
+   workflow toolbar and a modal, without changing the control's outer size. */
+body select:not([multiple]):not([size]),
+body select[size="1"]:not([multiple]) {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: linear-gradient(45deg, transparent 43%, currentColor 44% 60%, transparent 61%),
+                    linear-gradient(-45deg, transparent 43%, currentColor 44% 60%, transparent 61%);
+  background-position: right 17px center, right 12px center;
+  background-size: 6px 6px;
+  background-repeat: no-repeat;
+  padding-right: 33px;
+  text-overflow: ellipsis;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+body select:disabled { cursor: default; }
+body select[aria-expanded="true"]:not([multiple]) {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.select-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 6px;
+  max-width: calc(100vw - 20px);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  font: 500 14px/1.5 var(--font-sans);
+  overflow: hidden;
+  box-shadow: var(--shadow-lg);
+  outline: none;
+  --select-arrival: -4px;
+}
+.select-menu[data-side="above"] { --select-arrival: 4px; }
+.select-menu[open] { display: flex; flex-direction: column; }
+.select-menu::backdrop { background: transparent; }
+.select-options {
+  position: relative;
+  min-height: 0;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  outline: none;
+  scrollbar-width: thin;
+}
+.select-search {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+  margin-bottom: 5px;
+  padding-inline: 11px;
+  border-radius: var(--radius-md);
+  background: var(--surface-container);
+  color: var(--muted);
+}
+.select-search:focus-within { box-shadow: inset 0 0 0 1px var(--accent); }
+.select-search input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  border: none;
+  outline: none;
+}
+.select-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  min-height: 39px;
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.select-option span { flex: 1; min-width: 0; }
+.select-option .icon { flex-shrink: 0; }
+.select-option[aria-disabled="true"] { color: var(--subtle); cursor: default; }
+@media (hover: hover) {
+  .select-option:not([aria-disabled]):hover { background-color: var(--surface-hover); }
+}
+.select-option[aria-selected="true"]:not([aria-disabled]) {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+.select-option:not([aria-disabled]):active { background: var(--surface-hover); }
+.select-options:focus-visible .is-current, .select-search:focus-within + .select-options .is-current {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 62%, transparent);
+}
+.select-group, .select-empty {
+  color: var(--muted);
+  padding: 8px 12px 4px;
+  font-size: 12px;
+}
+.select-empty { padding-block: 16px; text-align: center; }
+@media (pointer: coarse) {
+  .select-option { min-height: 44px; }
+  .select-search input { height: 44px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .select-menu[open] { animation: open-options 220ms var(--ease-out); }
+}
+@keyframes open-options {
+  from { opacity: .5; transform: translateY(var(--select-arrival)); }
+  to { opacity: 1; transform: none; }
+}

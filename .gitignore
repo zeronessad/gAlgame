@@ -12,16 +12,20 @@ android/debug.keystore
 /.antigravity/
 [Aa][Gg][Ee][Nn][Tt].md
 [Aa][Gg][Ee][Nn][Tt][Ss].md
-/dist/
-/assets/fonts/
+dist/
+assets/fonts/
 /仅仅参考前端用/
 # Only the reviewed GARbro files in SHA256SUMS are tracked. Ignore local add-ons.
-/plugins/galgame-unpacker/bin/
+/杂项/Public/plugins/galgame-unpacker/bin/
 *.zip
 *.apk
 *.aab
 *.keystore
 *.jks
 
-/config.json
-/config.json.*.tmp
+config.json
+config.json.*.tmp
+
+/gAlgame_PC/
+/release-work/
+.workbuddy/

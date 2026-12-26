@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#f8f9fb" />
+  <meta name="description" content="gAlgame · AI 驱动的交互式视觉小说创作工作台。自由编织角色、世界、声音与每一种可能的结局。" />
+  <title>gAlgame · 你的故事，无限可能</title>
+  <link rel="modulepreload" href="/src/app.js" />
+  <script>
+    document.documentElement.classList.add('js');
+    window.addEventListener('unhandledrejection', function (e) {
+      if (e && e.reason && typeof e.reason.message === 'string' &&
+          (e.reason.message.includes('Transition was aborted') || e.reason.message.includes('Transition was skipped'))) {
+        e.preventDefault();
+      }
+    });
+  </script>
+  <link rel="stylesheet" href="/src/style.css" />
+  <link rel="stylesheet" href="/src/style-stage.css" />
+  <link rel="stylesheet" href="/src/style-library.css" />
+  <link rel="stylesheet" href="/src/style-dialogs.css" />
+  <link rel="stylesheet" href="/src/style-widgets.css" />
+  <link rel="stylesheet" href="/src/style-mobile.css" />
+  <link rel="stylesheet" href="/src/style-studio.css" />
+  <link rel="stylesheet" href="/src/style-workflows.css" />
+  <link rel="stylesheet" href="/src/style-services.css" />
+  <link rel="stylesheet" href="/src/style-timeline.css" />
+  <link rel="stylesheet" href="/src/style-portrait.css" />
+  <link rel="stylesheet" href="/src/style-select.css" />
+</head>
+<body>
+  <div id="app">
+    <div class="boot" role="status" aria-label="正在启动 gAlgame">
+      <div class="boot-wordmark">gAlgame</div>
+      <div class="boot-sub">故事创作工作台</div>
+    </div>
+  </div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+  <script type="module">
+    const splash = document.querySelector('#app .boot');
+    const hint = splash.querySelector('.boot-sub');
+    function offerRetry(message) {
+      if (!splash.isConnected) return;
+      hint.textContent = message;
+      if (splash.querySelector('button')) return;
+      const retry = document.createElement('button');
+      retry.className = 'btn primary';
+      retry.textContent = '重新加载';
+      retry.onclick = () => location.reload();
+      splash.append(retry);
+    }
+    // A large library can take a while. Never reload it automatically.
+    const timer = setTimeout(() => offerRetry('仍在启动，可以继续等待或重新加载。'), 20000);
+    try {
+      await import('/src/app.js');
+    } catch (error) {
+      if (error?.name === 'VersionError' || error?.message?.startsWith('无法识别旧工作区版本')) {
+        offerRetry('无法识别本地资料版本，请先备份后再迁移。');
+      } else if (error?.name === 'QuotaExceededError') {
+        offerRetry('本地存储空间不足，请腾出空间后重试。');
+      } else {
+        offerRetry('工作台启动失败，请重新加载。');
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  </script>
+</body>
+</html>
